@@ -28,6 +28,20 @@ higher signature thresholds.
 A controller can also deactivate the identity. Once deactivated, the identity
 rejects further events.
 
+## Credential-signing keys
+
+The control keys can authorize and revoke dedicated assertion keys. Anchor
+publishes these keys under `assertionMethod` in the DID document. Use separate
+key material for assertion, control, and device keys. The assertion method
+ID is derived from the public key and survives control-key rotation. Credential
+signers can use this ID as the JWT `kid`. Control keys still authorize
+on-ledger credential commitments and revocations.
+
+For routine assertion-key rollover, authorize a new key, switch signing to it,
+and leave the previous public key authorized until its credentials expire.
+Revoke a compromised key immediately. Once revoked, its method is absent from
+the current DID document.
+
 ## KERI influence
 
 Anchor's identity model draws heavily on Key Event Receipt Infrastructure

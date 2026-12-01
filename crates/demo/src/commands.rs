@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use anchor_client::{HistoryResult, QueryResult, RpcClient, TrustedChain, VerificationPolicy};
 use anchor_codec::hex;
 use anchor_identity::{
-    CredentialHash, DeviceId, IdentityAction, IdentityId, PublicKey, Sequence, SignedIdentityEvent,
-    derive_signed_event_id,
+    AssertionKeyId, CredentialHash, DeviceId, IdentityAction, IdentityId, PublicKey, Sequence,
+    SignedIdentityEvent, derive_signed_event_id,
 };
 use ed25519_dalek::SigningKey;
 
@@ -108,6 +108,17 @@ pub async fn query(
         );
     }
 
+    for (key_id, key) in state.assertion_keys() {
+        output::field(
+            "assertion key",
+            &format!(
+                "{} ({})",
+                hex::encode(key_id.as_bytes()),
+                hex::encode(key.as_bytes())
+            ),
+        );
+    }
+
     for (device_id, device) in state.devices() {
         output::field(
             "device",
@@ -196,6 +207,8 @@ fn event_summary(event: &SignedIdentityEvent) -> (Sequence, &'static str) {
                 IdentityAction::AuthorizeDevice(_) => "authorize device",
                 IdentityAction::RevokeDevice(_) => "revoke device",
                 IdentityAction::Deactivate => "deactivate",
+                IdentityAction::AuthorizeAssertionKey(_) => "authorize assertion key",
+                IdentityAction::RevokeAssertionKey(_) => "revoke assertion key",
                 IdentityAction::CommitCredential(_) => "commit credential",
                 IdentityAction::RevokeCredential(_) => "revoke credential",
             };
@@ -290,6 +303,66 @@ pub async fn revoke_device(
     let trusted = load_trusted_chain(genesis_path)?;
     let height =
         anchor_client::revoke_device(&client, &trusted, policy, id, &signers, device_id).await?;
+
+    output::success(&format!("committed at height {height}"));
+
+    Ok(())
+}
+
+/// Authorizes a new assertion key for an identity.
+pub async fn authorize_assertion_key(
+    node: &str,
+    genesis_path: &Path,
+    policy: &VerificationPolicy,
+    id_hex: &str,
+    key_paths: &[PathBuf],
+    assertion_key_hex: &str,
+) -> Result<(), CliError> {
+    let id = parse_identity_id(id_hex)?;
+    let signers = load_keys(key_paths)?;
+    let assertion_key = parse_public_key(assertion_key_hex)?;
+
+    let client = RpcClient::new(node);
+    let trusted = load_trusted_chain(genesis_path)?;
+    let height = anchor_client::authorize_assertion_key(
+        &client,
+        &trusted,
+        policy,
+        id,
+        &signers,
+        assertion_key,
+    )
+    .await?;
+
+    output::success(&format!("committed at height {height}"));
+
+    Ok(())
+}
+
+/// Revokes an authorized assertion key from an identity.
+pub async fn revoke_assertion_key(
+    node: &str,
+    genesis_path: &Path,
+    policy: &VerificationPolicy,
+    id_hex: &str,
+    key_paths: &[PathBuf],
+    assertion_key_id_hex: &str,
+) -> Result<(), CliError> {
+    let id = parse_identity_id(id_hex)?;
+    let signers = load_keys(key_paths)?;
+    let assertion_key_id = parse_assertion_key_id(assertion_key_id_hex)?;
+
+    let client = RpcClient::new(node);
+    let trusted = load_trusted_chain(genesis_path)?;
+    let height = anchor_client::revoke_assertion_key(
+        &client,
+        &trusted,
+        policy,
+        id,
+        &signers,
+        assertion_key_id,
+    )
+    .await?;
 
     output::success(&format!("committed at height {height}"));
 
@@ -408,6 +481,13 @@ fn parse_device_id(input: &str) -> Result<DeviceId, CliError> {
     let len = bytes.len();
 
     DeviceId::from_slice(&bytes).ok_or(CliError::InvalidDeviceIdLength(len))
+}
+
+fn parse_assertion_key_id(input: &str) -> Result<AssertionKeyId, CliError> {
+    let bytes = hex::decode(input)?;
+    let len = bytes.len();
+
+    AssertionKeyId::from_slice(&bytes).ok_or(CliError::InvalidAssertionKeyIdLength(len))
 }
 
 fn parse_credential_hash(input: &str) -> Result<CredentialHash, CliError> {

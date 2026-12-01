@@ -3,8 +3,8 @@ mod envelope;
 mod sequence;
 
 pub use action::{
-    AuthorizeDevice, CommitCredential, IdentityAction, RevokeCredential, RevokeDevice,
-    RotateControl,
+    AuthorizeAssertionKey, AuthorizeDevice, CommitCredential, IdentityAction, RevokeAssertionKey,
+    RevokeCredential, RevokeDevice, RotateControl,
 };
 pub use envelope::{IdentityEvent, SignedIdentityEvent, SignedOrdinaryEvent};
 pub use sequence::Sequence;

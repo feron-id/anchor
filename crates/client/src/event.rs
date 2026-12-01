@@ -1,8 +1,9 @@
 use anchor_codec::encode;
 use anchor_identity::{
-    AuthorizeDevice, CommitCredential, CredentialHash, DeviceId, EventId, EventSignatureTarget,
-    IdentityAction, IdentityEvent, IdentityId, IdentityState, Inception, InceptionSignatureTarget,
-    KeySet, KeySignature, PublicKey, RevokeCredential, RevokeDevice, RotateControl, Signature,
+    AssertionKeyId, AuthorizeAssertionKey, AuthorizeDevice, CommitCredential, CredentialHash,
+    DeviceId, EventId, EventSignatureTarget, IdentityAction, IdentityEvent, IdentityId,
+    IdentityState, Inception, InceptionSignatureTarget, KeySet, KeySignature, PublicKey,
+    RevokeAssertionKey, RevokeCredential, RevokeDevice, RotateControl, Signature,
     SignedIdentityEvent, SignedInception, SignedOrdinaryEvent, derive_event_signature_target,
     derive_identity_id, derive_inception_signature_target, derive_next_key_commitment,
     derive_signed_event_id,
@@ -145,6 +146,34 @@ pub async fn prepare_revoke_device(
         .await?
         .ok_or(ClientError::UnknownIdentity(id))?;
     let action = IdentityAction::revoke_device(RevokeDevice::new(device_id));
+
+    prepare_event(state, id, action)
+}
+
+/// Fetches an identity's current state and builds an assertion key authorization event ready for signing.
+pub async fn prepare_authorize_assertion_key(
+    client: &RpcClient,
+    id: IdentityId,
+    assertion_key: PublicKey,
+) -> Result<EventRequest, ClientError> {
+    let state = fetch_state_unverified(client, id)
+        .await?
+        .ok_or(ClientError::UnknownIdentity(id))?;
+    let action = IdentityAction::authorize_assertion_key(AuthorizeAssertionKey::new(assertion_key));
+
+    prepare_event(state, id, action)
+}
+
+/// Fetches an identity's current state and builds an assertion key revocation event ready for signing.
+pub async fn prepare_revoke_assertion_key(
+    client: &RpcClient,
+    id: IdentityId,
+    assertion_key_id: AssertionKeyId,
+) -> Result<EventRequest, ClientError> {
+    let state = fetch_state_unverified(client, id)
+        .await?
+        .ok_or(ClientError::UnknownIdentity(id))?;
+    let action = IdentityAction::revoke_assertion_key(RevokeAssertionKey::new(assertion_key_id));
 
     prepare_event(state, id, action)
 }
@@ -314,6 +343,36 @@ pub async fn revoke_device(
     device_id: DeviceId,
 ) -> Result<u64, ClientError> {
     let request = prepare_revoke_device(client, id, device_id).await?;
+    let signatures = sign_request(&request, signers)?;
+
+    finish_event(client, trusted, policy, request, signatures).await
+}
+
+/// Authorizes an assertion key, signing with `signers` and submitting it in one call.
+pub async fn authorize_assertion_key(
+    client: &RpcClient,
+    trusted: &TrustedChain,
+    policy: &VerificationPolicy,
+    id: IdentityId,
+    signers: &[SigningKey],
+    assertion_key: PublicKey,
+) -> Result<u64, ClientError> {
+    let request = prepare_authorize_assertion_key(client, id, assertion_key).await?;
+    let signatures = sign_request(&request, signers)?;
+
+    finish_event(client, trusted, policy, request, signatures).await
+}
+
+/// Revokes an assertion key, signing with `signers` and submitting it in one call.
+pub async fn revoke_assertion_key(
+    client: &RpcClient,
+    trusted: &TrustedChain,
+    policy: &VerificationPolicy,
+    id: IdentityId,
+    signers: &[SigningKey],
+    assertion_key_id: AssertionKeyId,
+) -> Result<u64, ClientError> {
+    let request = prepare_revoke_assertion_key(client, id, assertion_key_id).await?;
     let signatures = sign_request(&request, signers)?;
 
     finish_event(client, trusted, policy, request, signatures).await

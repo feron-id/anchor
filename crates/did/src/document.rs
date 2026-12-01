@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anchor_identity::{DeviceId, IdentityState, PublicKey};
+use anchor_identity::{AssertionKeyId, DeviceId, IdentityState, PublicKey};
 use multibase::Base;
 use ssi::{
     dids::{
@@ -23,6 +23,14 @@ pub fn device_key_id(did: impl std::fmt::Display, device_id: &DeviceId) -> Strin
     )
 }
 
+/// Returns the verification method ID for an assertion key.
+pub fn assertion_key_id(did: impl std::fmt::Display, key_id: &AssertionKeyId) -> String {
+    format!(
+        "{did}#assertion-{}",
+        multibase::encode(Base::Base58Btc, key_id.as_bytes())
+    )
+}
+
 /// Builds a DID Document from an identity's current state.
 pub fn build_document(did: &DIDBuf, state: &IdentityState) -> Document {
     let mut document = Document::new(did.clone());
@@ -34,13 +42,22 @@ pub fn build_document(did: &DIDBuf, state: &IdentityState) -> Document {
             .verification_method
             .push(verification_method(&id, did, key));
 
-        // Control keys keep all three relationships. Pre-rotation means a leaked control key
-        // can't take over rotation without the pre-committed next key,
-        // so the wider scope doesn't hurt us.
         let relationships = &mut document.verification_relationships;
         relationships.authentication.push(id.clone().into());
-        relationships.assertion_method.push(id.clone().into());
         relationships.capability_invocation.push(id.into());
+    }
+
+    for (key_id, key) in state.assertion_keys() {
+        let id = fragment_url(&assertion_key_id(did, key_id));
+
+        document
+            .verification_method
+            .push(verification_method(&id, did, key));
+
+        document
+            .verification_relationships
+            .assertion_method
+            .push(id.into());
     }
 
     for (device_id, device) in state.devices() {
@@ -94,8 +111,9 @@ fn verification_method(
 #[cfg(test)]
 mod tests {
     use anchor_identity::{
-        AuthorizeDevice, IdentityAction, IdentityEvent, SignedIdentityEvent, SignedOrdinaryEvent,
-        apply_ordinary_event, derive_device_id, derive_event_signature_target,
+        AuthorizeAssertionKey, AuthorizeDevice, IdentityAction, IdentityEvent, RevokeAssertionKey,
+        SignedIdentityEvent, SignedOrdinaryEvent, apply_ordinary_event, derive_assertion_key_id,
+        derive_device_id, derive_event_signature_target,
     };
     use anchor_testing::{control_key, genesis_state, key, sign, signing_key};
     use anyhow::Result;
@@ -106,7 +124,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn control_keys_get_full_authority_relationships() -> Result<()> {
+    fn control_keys_can_authenticate_and_invoke_capabilities() -> Result<()> {
         let signer = signing_key(0x11);
         let state = genesis_state(&signer, 0x22)?;
         let did = to_did(state.id());
@@ -124,7 +142,7 @@ mod tests {
         let relationships = &document.verification_relationships;
 
         assert_eq!(relationships.authentication.len(), 1);
-        assert_eq!(relationships.assertion_method.len(), 1);
+        assert!(relationships.assertion_method.is_empty());
         assert_eq!(relationships.capability_invocation.len(), 1);
 
         Ok(())
@@ -165,8 +183,84 @@ mod tests {
                 DIDURLReference::Relative(_) => false,
             }
         }));
-        assert_eq!(relationships.assertion_method.len(), 1);
+        assert!(relationships.assertion_method.is_empty());
         assert_eq!(relationships.capability_invocation.len(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn did_document_tracks_assertion_key_rollover_and_revocation() -> Result<()> {
+        let signer = signing_key(0x11);
+        let mut state = genesis_state(&signer, 0x22)?;
+        let did = to_did(state.id());
+        let first = key(0x55);
+        let second = key(0x66);
+        let first_id = derive_assertion_key_id(&first)?;
+        let first_method = assertion_key_id(&did, &first_id);
+        let second_method = assertion_key_id(&did, &derive_assertion_key_id(&second)?);
+
+        let steps = [
+            (
+                IdentityAction::authorize_assertion_key(AuthorizeAssertionKey::new(first)),
+                vec![first_method.as_str()],
+            ),
+            (
+                IdentityAction::authorize_assertion_key(AuthorizeAssertionKey::new(second)),
+                vec![first_method.as_str(), second_method.as_str()],
+            ),
+            (
+                IdentityAction::revoke_assertion_key(RevokeAssertionKey::new(first_id)),
+                vec![second_method.as_str()],
+            ),
+        ];
+
+        for (action, mut expected) in steps {
+            let event = IdentityEvent::new(
+                *state.id(),
+                state
+                    .sequence()
+                    .checked_next()
+                    .expect("sequence not exhausted"),
+                *state.latest_event(),
+                action,
+            );
+            let target = derive_event_signature_target(&event)?;
+            let signed =
+                SignedOrdinaryEvent::new(event, vec![sign(0, &signer, target.as_bytes())])?;
+            state = apply_ordinary_event(&state, &SignedIdentityEvent::ordinary(signed))?;
+
+            let document = build_document(&did, &state);
+            let methods = document
+                .verification_method
+                .iter()
+                .map(|method| method.id.as_str());
+            let relationships = &document.verification_relationships;
+            let mut assertions: Vec<_> = relationships
+                .assertion_method
+                .iter()
+                .filter_map(|method| match method.id() {
+                    DIDURLReference::Absolute(url) => Some(url.as_str()),
+                    DIDURLReference::Relative(_) => None,
+                })
+                .collect();
+
+            expected.sort_unstable();
+            assertions.sort_unstable();
+
+            assert_eq!(assertions, expected);
+            assert_eq!(relationships.authentication.len(), 1);
+            assert_eq!(relationships.capability_invocation.len(), 1);
+
+            let mut expected_methods = expected;
+            let controller_method = control_key_id(&did, 0);
+            expected_methods.push(controller_method.as_str());
+            expected_methods.sort_unstable();
+            let mut methods: Vec<_> = methods.collect();
+            methods.sort_unstable();
+
+            assert_eq!(methods, expected_methods);
+        }
 
         Ok(())
     }

@@ -2,11 +2,12 @@ use anchor_codec::{EncodeError, encode};
 use blake3::derive_key;
 
 use crate::{
-    DeviceId, EventId, EventSignatureTarget, IdentityEvent, IdentityId, Inception,
+    AssertionKeyId, DeviceId, EventId, EventSignatureTarget, IdentityEvent, IdentityId, Inception,
     InceptionSignatureTarget, KeySet, NextKeyCommitment, PublicKey, SignedIdentityEvent,
 };
 
 pub const IDENTITY_ID_DOMAIN: &str = "id.feron.anchor.commitment.identity-id.v0";
+const ASSERTION_KEY_ID_DOMAIN: &str = "id.feron.anchor.commitment.assertion-key-id.v0";
 pub const DEVICE_ID_DOMAIN: &str = "id.feron.anchor.commitment.device-id.v0";
 pub const NEXT_KEY_COMMITMENT_DOMAIN: &str = "id.feron.anchor.commitment.next-key-commitment.v0";
 pub const INCEPTION_SIGNATURE_DOMAIN: &str = "id.feron.anchor.commitment.inception-signature.v0";
@@ -27,6 +28,14 @@ pub fn derive_device_id(key: &PublicKey) -> Result<DeviceId, EncodeError> {
     let hash = derive_key(DEVICE_ID_DOMAIN, &bytes);
 
     Ok(DeviceId::from_bytes(hash))
+}
+
+/// Derives an assertion key's stable ID from its public key.
+pub fn derive_assertion_key_id(key: &PublicKey) -> Result<AssertionKeyId, EncodeError> {
+    let bytes = encode(key)?;
+    let hash = derive_key(ASSERTION_KEY_ID_DOMAIN, &bytes);
+
+    Ok(AssertionKeyId::from_bytes(hash))
 }
 
 /// Derives the commitment an inception or rotation binds to its next control set.
@@ -138,6 +147,7 @@ mod tests {
             derive_key(EVENT_SIGNATURE_DOMAIN, material),
             derive_key(SIGNED_EVENT_ID_DOMAIN, material),
             derive_key(DEVICE_ID_DOMAIN, material),
+            derive_key(ASSERTION_KEY_ID_DOMAIN, material),
         ];
 
         for (index, hash) in hashes.iter().enumerate() {

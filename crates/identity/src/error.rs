@@ -119,6 +119,14 @@ pub enum IdentityStateError {
     DuplicateDeviceId,
     #[error("too many devices: maximum is {maximum}")]
     TooManyDevices { maximum: usize },
+    #[error("invalid assertion public key")]
+    InvalidAssertionPublicKey,
+    #[error("could not derive assertion key ID: {0}")]
+    AssertionKeyId(#[source] EncodeError),
+    #[error("assertion key is already authorized")]
+    AssertionKeyAlreadyAuthorized,
+    #[error("too many assertion keys: maximum is {maximum}")]
+    TooManyAssertionKeys { maximum: usize },
 }
 
 #[non_exhaustive]
@@ -146,4 +154,6 @@ pub enum ApplyError {
     DeviceAlreadyAuthorized,
     #[error("device is not authorized")]
     DeviceNotAuthorized,
+    #[error("assertion key is not authorized")]
+    AssertionKeyNotAuthorized,
 }

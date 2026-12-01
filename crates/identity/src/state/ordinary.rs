@@ -17,7 +17,8 @@ pub fn apply_ordinary_event(
     let sequence = signed.event().sequence();
     let latest_event = derive_signed_event_id(event)?;
 
-    match signed.event().action() {
+    let action = signed.event().action();
+    let mut next = match action {
         IdentityAction::RotateControl(rotation) => {
             let revealed =
                 derive_next_key_commitment(rotation.control()).map_err(ApplyError::Commitment)?;
@@ -26,7 +27,7 @@ pub fn apply_ordinary_event(
                 return Err(ApplyError::CommitmentMismatch);
             }
 
-            Ok(IdentityState::from_parts(
+            IdentityState::from_parts(
                 id,
                 sequence,
                 latest_event,
@@ -34,7 +35,7 @@ pub fn apply_ordinary_event(
                 *rotation.commitment(),
                 Vec::new(),
                 state.is_deactivated(),
-            )?)
+            )
         }
         IdentityAction::AuthorizeDevice(authorization) => {
             let key = *authorization.key();
@@ -47,7 +48,7 @@ pub fn apply_ordinary_event(
             let mut devices = state.devices().clone();
             devices.insert(device_id, DeviceState::new(key));
 
-            Ok(IdentityState::from_parts(
+            IdentityState::from_parts(
                 id,
                 sequence,
                 latest_event,
@@ -55,7 +56,7 @@ pub fn apply_ordinary_event(
                 *state.commitment(),
                 devices.into_iter().collect(),
                 state.is_deactivated(),
-            )?)
+            )
         }
         IdentityAction::RevokeDevice(revocation) => {
             let mut devices = state.devices().clone();
@@ -64,7 +65,7 @@ pub fn apply_ordinary_event(
                 return Err(ApplyError::DeviceNotAuthorized);
             }
 
-            Ok(IdentityState::from_parts(
+            IdentityState::from_parts(
                 id,
                 sequence,
                 latest_event,
@@ -72,9 +73,9 @@ pub fn apply_ordinary_event(
                 *state.commitment(),
                 devices.into_iter().collect(),
                 state.is_deactivated(),
-            )?)
+            )
         }
-        IdentityAction::Deactivate => Ok(IdentityState::from_parts(
+        IdentityAction::Deactivate => IdentityState::from_parts(
             id,
             sequence,
             latest_event,
@@ -82,19 +83,34 @@ pub fn apply_ordinary_event(
             *state.commitment(),
             state.devices().clone().into_iter().collect(),
             true,
-        )?),
-        IdentityAction::CommitCredential(_) | IdentityAction::RevokeCredential(_) => {
-            Ok(IdentityState::from_parts(
-                id,
-                sequence,
-                latest_event,
-                state.control().clone(),
-                *state.commitment(),
-                state.devices().clone().into_iter().collect(),
-                state.is_deactivated(),
-            )?)
+        ),
+        IdentityAction::CommitCredential(_)
+        | IdentityAction::RevokeCredential(_)
+        | IdentityAction::AuthorizeAssertionKey(_)
+        | IdentityAction::RevokeAssertionKey(_) => IdentityState::from_parts(
+            id,
+            sequence,
+            latest_event,
+            state.control().clone(),
+            *state.commitment(),
+            state.devices().clone().into_iter().collect(),
+            state.is_deactivated(),
+        ),
+    }?
+    .with_existing_assertion_keys(state);
+
+    match action {
+        IdentityAction::AuthorizeAssertionKey(authorization) => {
+            next.authorize_assertion_key(*authorization.key())?;
         }
+        IdentityAction::RevokeAssertionKey(revocation) => {
+            next.remove_assertion_key(revocation.key_id())
+                .ok_or(ApplyError::AssertionKeyNotAuthorized)?;
+        }
+        _ => {}
     }
+
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -235,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_ordinary_event_rotate_control_updates_state_and_clears_devices() -> Result<()> {
+    fn control_rotation_clears_devices_and_preserves_assertion_keys() -> Result<()> {
         let current_signer = signing_key(0x11);
         let next_signer = signing_key(0x55);
         let control = KeySet::new(1, vec![control_key(&current_signer)])?;
@@ -256,6 +272,26 @@ mod tests {
         let state = apply_ordinary_event(&state, &authorize)?;
         assert!(!state.devices().is_empty());
 
+        let assertion_signer = signing_key(0x88);
+        let assertion_key = control_key(&assertion_signer);
+        let action = IdentityAction::authorize_assertion_key(crate::AuthorizeAssertionKey::new(
+            assertion_key,
+        ));
+        let authorize = ordinary_event(&state, action.clone(), &current_signer)?;
+        let encoded = anchor_codec::encode(&authorize)?;
+        let authorize = anchor_codec::decode::<SignedIdentityEvent>(&encoded)?;
+        let state = apply_ordinary_event(&state, &authorize)?;
+        let key_id = crate::derive_assertion_key_id(&assertion_key)?;
+        assert_eq!(state.assertion_keys().get(&key_id), Some(&assertion_key));
+
+        let duplicate = ordinary_event(&state, action, &current_signer)?;
+        assert!(matches!(
+            apply_ordinary_event(&state, &duplicate),
+            Err(ApplyError::State(
+                crate::IdentityStateError::AssertionKeyAlreadyAuthorized
+            ))
+        ));
+
         let new_commitment = derive_next_key_commitment(&dummy_keyset(1, &[0x77])?)?;
         let rotation = RotateControl::new(next_control.clone(), new_commitment);
         let event = ordinary_event(
@@ -269,7 +305,29 @@ mod tests {
         assert_eq!(next.control(), &next_control);
         assert_eq!(*next.commitment(), new_commitment);
         assert!(next.devices().is_empty());
-        assert_eq!(next.sequence(), Sequence::from_u64(2));
+        assert_eq!(next.sequence(), Sequence::from_u64(3));
+        assert_eq!(next.assertion_keys(), state.assertion_keys());
+        let bytes = anchor_codec::encode(&next)?;
+        assert_eq!(anchor_codec::decode::<IdentityState>(&bytes)?, next);
+
+        let action = IdentityAction::revoke_assertion_key(crate::RevokeAssertionKey::new(key_id));
+        let unauthorized = ordinary_event(&next, action.clone(), &assertion_signer)?;
+        assert!(matches!(
+            apply_ordinary_event(&next, &unauthorized),
+            Err(ApplyError::EventVerification(_))
+        ));
+
+        let revoke = ordinary_event(&next, action.clone(), &next_signer)?;
+        let encoded = anchor_codec::encode(&revoke)?;
+        let revoke = anchor_codec::decode::<SignedIdentityEvent>(&encoded)?;
+        let revoked = apply_ordinary_event(&next, &revoke)?;
+        assert!(revoked.assertion_keys().is_empty());
+
+        let repeated = ordinary_event(&revoked, action, &next_signer)?;
+        assert!(matches!(
+            apply_ordinary_event(&revoked, &repeated),
+            Err(ApplyError::AssertionKeyNotAuthorized)
+        ));
 
         Ok(())
     }

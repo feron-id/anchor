@@ -28,6 +28,8 @@ pub enum CliError {
     InvalidIdLength(usize),
     #[error("device ID must be exactly 32 bytes, got {0}")]
     InvalidDeviceIdLength(usize),
+    #[error("assertion key ID must be exactly 32 bytes, got {0}")]
+    InvalidAssertionKeyIdLength(usize),
     #[error("credential hash must be exactly 32 bytes, got {0}")]
     InvalidCredentialHashLength(usize),
 }

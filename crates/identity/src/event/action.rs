@@ -1,20 +1,27 @@
 use anchor_codec::{DecodeError, DecodeValue, EncodeError, EncodeValue, require_array_length};
 use minicbor::Encoder;
 
-use crate::{CredentialHash, DecodeIdentityError, DeviceId, KeySet, NextKeyCommitment, PublicKey};
+use crate::{
+    AssertionKeyId, CredentialHash, DecodeIdentityError, DeviceId, KeySet, NextKeyCommitment,
+    PublicKey,
+};
 
 pub(crate) const ROTATE_CONTROL_ACTION_TAG: u16 = 0;
 pub(crate) const AUTHORIZE_DEVICE_ACTION_TAG: u16 = 1;
 pub(crate) const REVOKE_DEVICE_ACTION_TAG: u16 = 2;
-pub(crate) const DEACTIVATE_ACTION_TAG: u16 = 3;
-pub(crate) const COMMIT_CREDENTIAL_ACTION_TAG: u16 = 4;
-pub(crate) const REVOKE_CREDENTIAL_ACTION_TAG: u16 = 5;
+pub(crate) const AUTHORIZE_ASSERTION_KEY_ACTION_TAG: u16 = 3;
+pub(crate) const REVOKE_ASSERTION_KEY_ACTION_TAG: u16 = 4;
+pub(crate) const DEACTIVATE_ACTION_TAG: u16 = 5;
+pub(crate) const COMMIT_CREDENTIAL_ACTION_TAG: u16 = 6;
+pub(crate) const REVOKE_CREDENTIAL_ACTION_TAG: u16 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityAction {
     RotateControl(RotateControl),
     AuthorizeDevice(AuthorizeDevice),
     RevokeDevice(RevokeDevice),
+    AuthorizeAssertionKey(AuthorizeAssertionKey),
+    RevokeAssertionKey(RevokeAssertionKey),
     Deactivate,
     CommitCredential(CommitCredential),
     RevokeCredential(RevokeCredential),
@@ -34,6 +41,16 @@ impl IdentityAction {
     /// Wraps a device-revocation action.
     pub const fn revoke_device(revocation: RevokeDevice) -> Self {
         Self::RevokeDevice(revocation)
+    }
+
+    /// Wraps an assertion key authorization.
+    pub const fn authorize_assertion_key(authorization: AuthorizeAssertionKey) -> Self {
+        Self::AuthorizeAssertionKey(authorization)
+    }
+
+    /// Wraps an assertion key revocation.
+    pub const fn revoke_assertion_key(revocation: RevokeAssertionKey) -> Self {
+        Self::RevokeAssertionKey(revocation)
     }
 
     /// Creates a deactivation action.
@@ -68,6 +85,14 @@ impl EncodeValue for IdentityAction {
             Self::RevokeDevice(device) => {
                 encoder.u16(REVOKE_DEVICE_ACTION_TAG)?;
                 device.encode_value(encoder)?;
+            }
+            Self::AuthorizeAssertionKey(authorization) => {
+                encoder.u16(AUTHORIZE_ASSERTION_KEY_ACTION_TAG)?;
+                authorization.encode_value(encoder)?;
+            }
+            Self::RevokeAssertionKey(revocation) => {
+                encoder.u16(REVOKE_ASSERTION_KEY_ACTION_TAG)?;
+                revocation.encode_value(encoder)?;
             }
             Self::Deactivate => {
                 encoder.u16(DEACTIVATE_ACTION_TAG)?;
@@ -111,6 +136,12 @@ impl DecodeValue for IdentityAction {
 
                 Ok(Self::RevokeDevice(revocation))
             }
+            AUTHORIZE_ASSERTION_KEY_ACTION_TAG => Ok(Self::AuthorizeAssertionKey(
+                AuthorizeAssertionKey::decode_value(decoder)?,
+            )),
+            REVOKE_ASSERTION_KEY_ACTION_TAG => Ok(Self::RevokeAssertionKey(
+                RevokeAssertionKey::decode_value(decoder)?,
+            )),
             DEACTIVATE_ACTION_TAG => {
                 require_array_length(decoder, 0)?;
 
@@ -256,6 +287,83 @@ impl DecodeValue for RevokeDevice {
         let device = DeviceId::decode_value(decoder)?;
 
         Ok(Self::new(device))
+    }
+}
+
+/// Authorizes a public key for credential signing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorizeAssertionKey {
+    key: PublicKey,
+}
+
+impl AuthorizeAssertionKey {
+    /// Creates an authorization for the given assertion public key.
+    pub const fn new(key: PublicKey) -> Self {
+        Self { key }
+    }
+
+    /// Returns the assertion public key.
+    pub const fn key(&self) -> &PublicKey {
+        &self.key
+    }
+}
+
+impl EncodeValue for AuthorizeAssertionKey {
+    fn encode_value(&self, encoder: &mut Encoder<Vec<u8>>) -> Result<(), EncodeError> {
+        encoder.array(1)?;
+        self.key().encode_value(encoder)?;
+
+        Ok(())
+    }
+}
+
+impl DecodeValue for AuthorizeAssertionKey {
+    type Error = DecodeIdentityError;
+
+    fn decode_value(decoder: &mut minicbor::Decoder<'_>) -> Result<Self, Self::Error> {
+        require_array_length(decoder, 1)?;
+
+        let key = PublicKey::decode_value(decoder)?;
+
+        Ok(Self::new(key))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokeAssertionKey {
+    key_id: AssertionKeyId,
+}
+
+impl RevokeAssertionKey {
+    /// Creates a revocation for the given assertion key ID.
+    pub const fn new(key_id: AssertionKeyId) -> Self {
+        Self { key_id }
+    }
+
+    /// Returns the ID of the assertion key being revoked.
+    pub const fn key_id(&self) -> &AssertionKeyId {
+        &self.key_id
+    }
+}
+
+impl EncodeValue for RevokeAssertionKey {
+    fn encode_value(&self, encoder: &mut Encoder<Vec<u8>>) -> Result<(), EncodeError> {
+        encoder.array(1)?;
+        self.key_id().encode_value(encoder)?;
+
+        Ok(())
+    }
+}
+
+impl DecodeValue for RevokeAssertionKey {
+    type Error = DecodeIdentityError;
+
+    fn decode_value(decoder: &mut minicbor::Decoder<'_>) -> Result<Self, Self::Error> {
+        require_array_length(decoder, 1)?;
+
+        let key_id = AssertionKeyId::decode_value(decoder)?;
+
+        Ok(Self::new(key_id))
     }
 }
 

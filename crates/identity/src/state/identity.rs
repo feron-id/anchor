@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 
 use anchor_codec::{
-    DecodeError, DecodeValue, EncodeError, EncodeValue, read_bounded_map_length,
-    require_array_length,
+    DecodeError, DecodeValue, EncodeError, EncodeValue, read_bounded_array_length,
+    read_bounded_map_length, require_array_length,
 };
 use minicbor::{Decoder, Encoder};
 
 use crate::{
-    DecodeIdentityError, DeviceId, EventId, IdentityId, IdentityStateError, KeySet,
-    NextKeyCommitment, PublicKey, Sequence, derive_device_id,
+    AssertionKeyId, DecodeIdentityError, DeviceId, EventId, IdentityId, IdentityStateError, KeySet,
+    NextKeyCommitment, PublicKey, Sequence, derive_assertion_key_id, derive_device_id,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,13 +19,15 @@ pub struct IdentityState {
     control: KeySet,
     commitment: NextKeyCommitment,
     devices: BTreeMap<DeviceId, DeviceState>,
+    assertion_keys: BTreeMap<AssertionKeyId, PublicKey>,
     deactivated: bool,
 }
 
 impl IdentityState {
     pub const MAX_DEVICES: usize = 32;
+    pub const MAX_ASSERTION_KEYS: usize = 32;
 
-    /// Builds a validated identity state from its parts, rejecting invalid or inconsistent input:
+    /// Builds a validated identity state with no assertion keys, rejecting invalid input:
     /// invalid control or device public keys, too many devices, a device ID that doesn't match
     /// its derived key, or duplicate device IDs.
     pub fn from_parts(
@@ -75,6 +77,7 @@ impl IdentityState {
             control,
             commitment,
             devices: device_map,
+            assertion_keys: BTreeMap::new(),
             deactivated,
         })
     }
@@ -109,6 +112,42 @@ impl IdentityState {
         &self.devices
     }
 
+    /// Returns the identity's currently authorized credential-signing keys.
+    pub const fn assertion_keys(&self) -> &BTreeMap<AssertionKeyId, PublicKey> {
+        &self.assertion_keys
+    }
+
+    pub(super) fn authorize_assertion_key(
+        &mut self,
+        key: PublicKey,
+    ) -> Result<(), IdentityStateError> {
+        if !is_valid_public_key(&key) {
+            return Err(IdentityStateError::InvalidAssertionPublicKey);
+        }
+
+        let id = derive_assertion_key_id(&key).map_err(IdentityStateError::AssertionKeyId)?;
+        if self.assertion_keys.contains_key(&id) {
+            return Err(IdentityStateError::AssertionKeyAlreadyAuthorized);
+        }
+        if self.assertion_keys.len() == Self::MAX_ASSERTION_KEYS {
+            return Err(IdentityStateError::TooManyAssertionKeys {
+                maximum: Self::MAX_ASSERTION_KEYS,
+            });
+        }
+
+        self.assertion_keys.insert(id, key);
+        Ok(())
+    }
+
+    pub(super) fn remove_assertion_key(&mut self, id: &AssertionKeyId) -> Option<PublicKey> {
+        self.assertion_keys.remove(id)
+    }
+
+    pub(super) fn with_existing_assertion_keys(mut self, previous: &Self) -> Self {
+        self.assertion_keys.clone_from(previous.assertion_keys());
+        self
+    }
+
     /// Returns whether the identity has been permanently deactivated.
     pub const fn is_deactivated(&self) -> bool {
         self.deactivated
@@ -124,7 +163,7 @@ fn is_valid_public_key(key: &PublicKey) -> bool {
 
 impl EncodeValue for IdentityState {
     fn encode_value(&self, encoder: &mut Encoder<Vec<u8>>) -> Result<(), EncodeError> {
-        encoder.array(7)?;
+        encoder.array(8)?;
         self.id().encode_value(encoder)?;
         self.sequence().encode_value(encoder)?;
         self.latest_event().encode_value(encoder)?;
@@ -139,6 +178,10 @@ impl EncodeValue for IdentityState {
         }
 
         encoder.bool(self.is_deactivated())?;
+        encoder.array(self.assertion_keys().len() as u64)?;
+        for key in self.assertion_keys().values() {
+            key.encode_value(encoder)?;
+        }
 
         Ok(())
     }
@@ -148,7 +191,7 @@ impl DecodeValue for IdentityState {
     type Error = DecodeIdentityError;
 
     fn decode_value(decoder: &mut Decoder<'_>) -> Result<Self, Self::Error> {
-        require_array_length(decoder, 7)?;
+        require_array_length(decoder, 8)?;
 
         let id = IdentityId::decode_value(decoder)?;
         let sequence = Sequence::decode_value(decoder)?;
@@ -168,7 +211,7 @@ impl DecodeValue for IdentityState {
 
         let deactivated = decoder.bool().map_err(DecodeError::from)?;
 
-        Ok(Self::from_parts(
+        let mut state = Self::from_parts(
             id,
             sequence,
             latest_event,
@@ -176,7 +219,14 @@ impl DecodeValue for IdentityState {
             commitment,
             devices,
             deactivated,
-        )?)
+        )?;
+
+        let count = read_bounded_array_length(decoder, Self::MAX_ASSERTION_KEYS)?;
+        for _ in 0..count {
+            state.authorize_assertion_key(PublicKey::decode_value(decoder)?)?;
+        }
+
+        Ok(state)
     }
 }
 

@@ -91,6 +91,24 @@ enum Command {
         #[command(flatten)]
         verification: VerificationArgs,
     },
+    AuthorizeAssertionKey {
+        id: String,
+        #[arg(long = "key", required = true)]
+        keys: Vec<PathBuf>,
+        #[arg(long)]
+        assertion_key: String,
+        #[command(flatten)]
+        verification: VerificationArgs,
+    },
+    RevokeAssertionKey {
+        id: String,
+        #[arg(long = "key", required = true)]
+        keys: Vec<PathBuf>,
+        #[arg(long)]
+        assertion_key_id: String,
+        #[command(flatten)]
+        verification: VerificationArgs,
+    },
     CommitCredential {
         id: String,
         #[arg(long = "key", required = true)]
@@ -236,6 +254,40 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 &id,
                 &keys,
                 &device_id,
+            )
+            .await
+        }
+        Command::AuthorizeAssertionKey {
+            id,
+            keys,
+            assertion_key,
+            verification,
+        } => {
+            let policy = verification.policy();
+            commands::authorize_assertion_key(
+                &cli.node,
+                &verification.genesis,
+                &policy,
+                &id,
+                &keys,
+                &assertion_key,
+            )
+            .await
+        }
+        Command::RevokeAssertionKey {
+            id,
+            keys,
+            assertion_key_id,
+            verification,
+        } => {
+            let policy = verification.policy();
+            commands::revoke_assertion_key(
+                &cli.node,
+                &verification.genesis,
+                &policy,
+                &id,
+                &keys,
+                &assertion_key_id,
             )
             .await
         }
