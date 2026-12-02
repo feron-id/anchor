@@ -81,7 +81,7 @@ pub fn deactivate_event(state: &IdentityState, signer: &SigningKey) -> Result<Si
         IdentityAction::deactivate(),
     );
     let target = derive_event_signature_target(&event)?;
-    let signed = SignedOrdinaryEvent::new(event, vec![sign(0, signer, target.as_bytes())])?;
+    let signed = SignedOrdinaryEvent::new_control(event, vec![sign(0, signer, target.as_bytes())])?;
 
     Ok(SignedIdentityEvent::ordinary(signed))
 }
@@ -104,7 +104,7 @@ pub fn rotate_event(
         IdentityAction::rotate_control(rotation),
     );
     let target = derive_event_signature_target(&event)?;
-    let signed = SignedOrdinaryEvent::new(
+    let signed = SignedOrdinaryEvent::new_control(
         event,
         vec![sign(0, &signing_key(control_seed), target.as_bytes())],
     )?;

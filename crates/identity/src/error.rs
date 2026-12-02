@@ -94,6 +94,12 @@ pub enum EventVerificationError {
     UnexpectedSequence,
     #[error("event previous ID does not match current state")]
     PreviousMismatch,
+    #[error("assertion authorization is only allowed for credential commitments")]
+    AssertionAuthorizationNotAllowed,
+    #[error("assertion key is not authorized in the current state")]
+    AssertionKeyNotAuthorized,
+    #[error("invalid assertion signature")]
+    InvalidAssertionSignature,
     #[error("signature count {actual} does not meet threshold {threshold}")]
     InsufficientSignatures { threshold: u16, actual: usize },
     #[error("signature key index {index} is out of range for {key_count} keys")]

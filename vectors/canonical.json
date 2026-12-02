@@ -11,7 +11,7 @@
     ],
     "event_ids": [
       {
-      "expected": "74766f670b629653e47c2440c14247f0431cc9ef1f0f93e0f826bd7f866ef1dc",
+      "expected": "32dd2a614c240ed378c1816dd77f465e1e483ffd81ab345bb4c9f7481854bf4a",
         "signed_identity_event": {
           "event": {
             "action": {

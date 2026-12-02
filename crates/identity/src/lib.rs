@@ -25,9 +25,9 @@ pub use error::{
     SignedInceptionError,
 };
 pub use event::{
-    AuthorizeAssertionKey, AuthorizeDevice, CommitCredential, EVENT_VERSION, IdentityAction,
-    IdentityEvent, RevokeAssertionKey, RevokeCredential, RevokeDevice, RotateControl, Sequence,
-    SignedIdentityEvent, SignedOrdinaryEvent,
+    AuthorizeAssertionKey, AuthorizeDevice, CommitCredential, EVENT_VERSION, EventAuthorization,
+    IdentityAction, IdentityEvent, RevokeAssertionKey, RevokeCredential, RevokeDevice,
+    RotateControl, Sequence, SignedIdentityEvent, SignedOrdinaryEvent,
 };
 pub use inception::{Inception, SignedInception};
 pub use signing::{KeySet, KeySignature, PublicKey, Signature};

@@ -1,9 +1,10 @@
 use p256::ecdsa::signature::Verifier as _;
 
 use crate::{
-    EventVerificationError, IdentityAction, IdentityId, IdentityState, InceptionVerificationError,
-    KeySet, KeySignature, PublicKey, Signature, SignedInception, SignedOrdinaryEvent,
-    derive_event_signature_target, derive_identity_id, derive_inception_signature_target,
+    EventAuthorization, EventVerificationError, IdentityAction, IdentityId, IdentityState,
+    InceptionVerificationError, KeySet, KeySignature, PublicKey, Signature, SignedInception,
+    SignedOrdinaryEvent, derive_event_signature_target, derive_identity_id,
+    derive_inception_signature_target,
 };
 
 /// Verifies a signed inception's control-key signatures and returns the resulting identity ID.
@@ -19,7 +20,7 @@ pub fn verify_signed_inception(
 }
 
 /// Verifies a signed ordinary event against an identity's current state, checking sequencing,
-/// linkage, and control-key signatures.
+/// linkage, and authorization.
 pub fn verify_signed_ordinary_event(
     state: &IdentityState,
     signed: &SignedOrdinaryEvent,
@@ -47,21 +48,37 @@ pub fn verify_signed_ordinary_event(
         return Err(EventVerificationError::PreviousMismatch);
     }
 
-    let control = match event.action() {
-        IdentityAction::RotateControl(rotation) => rotation.control(),
-        _ => state.control(),
-    };
+    match signed.authorization() {
+        EventAuthorization::Control { signatures } => {
+            let control = match event.action() {
+                IdentityAction::RotateControl(rotation) => rotation.control(),
+                _ => state.control(),
+            };
 
-    if signed.signatures().len() < usize::from(control.threshold()) {
-        return Err(EventVerificationError::InsufficientSignatures {
-            threshold: control.threshold(),
-            actual: signed.signatures().len(),
-        });
+            if signatures.len() < usize::from(control.threshold()) {
+                return Err(EventVerificationError::InsufficientSignatures {
+                    threshold: control.threshold(),
+                    actual: signatures.len(),
+                });
+            }
+
+            let target = derive_event_signature_target(event)?;
+            verify_key_signatures(control, target.as_bytes(), signatures)?;
+        }
+        EventAuthorization::Assertion { key_id, signature } => {
+            if !matches!(event.action(), IdentityAction::CommitCredential(_)) {
+                return Err(EventVerificationError::AssertionAuthorizationNotAllowed);
+            }
+
+            let key = state
+                .assertion_keys()
+                .get(key_id)
+                .ok_or(EventVerificationError::AssertionKeyNotAuthorized)?;
+            let target = derive_event_signature_target(event)?;
+            verify_signature(key, target.as_bytes(), signature)
+                .map_err(|_| EventVerificationError::InvalidAssertionSignature)?;
+        }
     }
-
-    let target = derive_event_signature_target(event)?;
-
-    verify_key_signatures(control, target.as_bytes(), signed.signatures())?;
 
     Ok(())
 }
@@ -79,54 +96,55 @@ fn verify_key_signatures(
             },
         )?;
 
-        match (key, entry.signature()) {
-            (PublicKey::Ed25519(key_bytes), Signature::Ed25519(sig_bytes)) => {
-                let verifying_key =
-                    ed25519_dalek::VerifyingKey::from_bytes(key_bytes).map_err(|_| {
-                        KeySignatureError::InvalidPublicKey {
-                            key_index: entry.key_index(),
-                        }
-                    })?;
-                let signature = ed25519_dalek::Signature::from_bytes(sig_bytes);
-
-                verifying_key
-                    .verify_strict(target, &signature)
-                    .map_err(|_| KeySignatureError::InvalidSignature {
-                        key_index: entry.key_index(),
-                    })?;
-            }
-            (PublicKey::P256(key_bytes), Signature::P256(sig_bytes)) => {
-                let verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(key_bytes.as_ref())
-                    .map_err(|_| KeySignatureError::InvalidPublicKey {
-                        key_index: entry.key_index(),
-                    })?;
-                let signature = p256::ecdsa::Signature::from_slice(sig_bytes).map_err(|_| {
-                    KeySignatureError::InvalidSignature {
-                        key_index: entry.key_index(),
-                    }
-                })?;
-
-                if signature.normalize_s() != signature {
-                    return Err(KeySignatureError::InvalidSignature {
-                        key_index: entry.key_index(),
-                    });
-                }
-
-                verifying_key.verify(target, &signature).map_err(|_| {
-                    KeySignatureError::InvalidSignature {
-                        key_index: entry.key_index(),
-                    }
-                })?;
-            }
-            _ => {
-                return Err(KeySignatureError::InvalidSignature {
-                    key_index: entry.key_index(),
-                });
-            }
-        }
+        verify_signature(key, target, entry.signature()).map_err(|error| match error {
+            SignatureError::InvalidPublicKey => KeySignatureError::InvalidPublicKey {
+                key_index: entry.key_index(),
+            },
+            SignatureError::InvalidSignature => KeySignatureError::InvalidSignature {
+                key_index: entry.key_index(),
+            },
+        })?;
     }
 
     Ok(())
+}
+
+enum SignatureError {
+    InvalidPublicKey,
+    InvalidSignature,
+}
+
+fn verify_signature(
+    key: &PublicKey,
+    target: &[u8],
+    signature: &Signature,
+) -> Result<(), SignatureError> {
+    match (key, signature) {
+        (PublicKey::Ed25519(key_bytes), Signature::Ed25519(sig_bytes)) => {
+            let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(key_bytes)
+                .map_err(|_| SignatureError::InvalidPublicKey)?;
+            let signature = ed25519_dalek::Signature::from_bytes(sig_bytes);
+
+            verifying_key
+                .verify_strict(target, &signature)
+                .map_err(|_| SignatureError::InvalidSignature)
+        }
+        (PublicKey::P256(key_bytes), Signature::P256(sig_bytes)) => {
+            let verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(key_bytes.as_ref())
+                .map_err(|_| SignatureError::InvalidPublicKey)?;
+            let signature = p256::ecdsa::Signature::from_slice(sig_bytes)
+                .map_err(|_| SignatureError::InvalidSignature)?;
+
+            if signature.normalize_s() != signature {
+                return Err(SignatureError::InvalidSignature);
+            }
+
+            verifying_key
+                .verify(target, &signature)
+                .map_err(|_| SignatureError::InvalidSignature)
+        }
+        _ => Err(SignatureError::InvalidSignature),
+    }
 }
 
 enum KeySignatureError {
@@ -540,7 +558,8 @@ mod tests {
             IdentityAction::deactivate(),
         );
         let target = derive_event_signature_target(&event)?;
-        let signed = SignedOrdinaryEvent::new(event, vec![sign(0, &signer, target.as_bytes())])?;
+        let signed =
+            SignedOrdinaryEvent::new_control(event, vec![sign(0, &signer, target.as_bytes())])?;
 
         let result = verify_signed_ordinary_event(&state, &signed);
 
@@ -565,7 +584,8 @@ mod tests {
             IdentityAction::deactivate(),
         );
         let target = derive_event_signature_target(&event)?;
-        let signed = SignedOrdinaryEvent::new(event, vec![sign(0, &signer, target.as_bytes())])?;
+        let signed =
+            SignedOrdinaryEvent::new_control(event, vec![sign(0, &signer, target.as_bytes())])?;
 
         let result = verify_signed_ordinary_event(&state, &signed);
 
@@ -589,7 +609,7 @@ mod tests {
             *state.latest_event(),
             IdentityAction::deactivate(),
         );
-        let signed = SignedOrdinaryEvent::new(event, Vec::new())?;
+        let signed = SignedOrdinaryEvent::new_control(event, Vec::new())?;
 
         let result = verify_signed_ordinary_event(&state, &signed);
 

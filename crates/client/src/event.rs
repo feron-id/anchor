@@ -1,12 +1,12 @@
 use anchor_codec::encode;
 use anchor_identity::{
     AssertionKeyId, AuthorizeAssertionKey, AuthorizeDevice, CommitCredential, CredentialHash,
-    DeviceId, EventId, EventSignatureTarget, IdentityAction, IdentityEvent, IdentityId,
-    IdentityState, Inception, InceptionSignatureTarget, KeySet, KeySignature, PublicKey,
-    RevokeAssertionKey, RevokeCredential, RevokeDevice, RotateControl, Signature,
-    SignedIdentityEvent, SignedInception, SignedOrdinaryEvent, derive_event_signature_target,
-    derive_identity_id, derive_inception_signature_target, derive_next_key_commitment,
-    derive_signed_event_id,
+    DeviceId, EventAuthorization, EventId, EventSignatureTarget, IdentityAction, IdentityEvent,
+    IdentityId, IdentityState, Inception, InceptionSignatureTarget, KeySet, KeySignature,
+    PublicKey, RevokeAssertionKey, RevokeCredential, RevokeDevice, RotateControl, Signature,
+    SignedIdentityEvent, SignedInception, SignedOrdinaryEvent, derive_assertion_key_id,
+    derive_event_signature_target, derive_identity_id, derive_inception_signature_target,
+    derive_next_key_commitment, derive_signed_event_id,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -86,7 +86,7 @@ impl EventRequest {
         &self.event
     }
 
-    /// Returns the bytes control keys must sign to authorize this event.
+    /// Returns the bytes the authorizing keys must sign.
     pub fn signing_target(&self) -> &[u8] {
         self.target.as_bytes()
     }
@@ -242,18 +242,20 @@ fn prepare_event(
     })
 }
 
-/// Signs, broadcasts, and confirms an ordinary event, returning its commit height.
+/// Broadcasts an ordinary event with the supplied authorization and returns its commit height.
 pub async fn finish_event(
     client: &RpcClient,
     trusted: &TrustedChain,
     policy: &VerificationPolicy,
     request: EventRequest,
-    mut signatures: Vec<KeySignature>,
+    mut authorization: EventAuthorization,
 ) -> Result<u64, ClientError> {
-    signatures.sort_by_key(KeySignature::key_index);
+    if let EventAuthorization::Control { signatures } = &mut authorization {
+        signatures.sort_by_key(KeySignature::key_index);
+    }
 
     let id = *request.event().identity();
-    let signed = SignedOrdinaryEvent::new(request.event, signatures)?;
+    let signed = SignedOrdinaryEvent::new(request.event, authorization)?;
     let identity_event = SignedIdentityEvent::ordinary(signed);
     let expected_event = derive_signed_event_id(&identity_event)?;
     let tx = encode(&identity_event)?;
@@ -313,9 +315,9 @@ pub async fn rotate_control(
     )
     .await?;
 
-    let signatures = sign_request(&request, signers)?;
+    let authorization = sign_control_request(&request, signers)?;
 
-    finish_event(client, trusted, policy, request, signatures).await
+    finish_event(client, trusted, policy, request, authorization).await
 }
 
 /// Authorizes a device, signing with `signers` and submitting it in one call.
@@ -328,9 +330,9 @@ pub async fn authorize_device(
     device_key: PublicKey,
 ) -> Result<u64, ClientError> {
     let request = prepare_authorize_device(client, id, device_key).await?;
-    let signatures = sign_request(&request, signers)?;
+    let authorization = sign_control_request(&request, signers)?;
 
-    finish_event(client, trusted, policy, request, signatures).await
+    finish_event(client, trusted, policy, request, authorization).await
 }
 
 /// Revokes a device, signing with `signers` and submitting it in one call.
@@ -343,9 +345,9 @@ pub async fn revoke_device(
     device_id: DeviceId,
 ) -> Result<u64, ClientError> {
     let request = prepare_revoke_device(client, id, device_id).await?;
-    let signatures = sign_request(&request, signers)?;
+    let authorization = sign_control_request(&request, signers)?;
 
-    finish_event(client, trusted, policy, request, signatures).await
+    finish_event(client, trusted, policy, request, authorization).await
 }
 
 /// Authorizes an assertion key, signing with `signers` and submitting it in one call.
@@ -358,9 +360,9 @@ pub async fn authorize_assertion_key(
     assertion_key: PublicKey,
 ) -> Result<u64, ClientError> {
     let request = prepare_authorize_assertion_key(client, id, assertion_key).await?;
-    let signatures = sign_request(&request, signers)?;
+    let authorization = sign_control_request(&request, signers)?;
 
-    finish_event(client, trusted, policy, request, signatures).await
+    finish_event(client, trusted, policy, request, authorization).await
 }
 
 /// Revokes an assertion key, signing with `signers` and submitting it in one call.
@@ -373,9 +375,9 @@ pub async fn revoke_assertion_key(
     assertion_key_id: AssertionKeyId,
 ) -> Result<u64, ClientError> {
     let request = prepare_revoke_assertion_key(client, id, assertion_key_id).await?;
-    let signatures = sign_request(&request, signers)?;
+    let authorization = sign_control_request(&request, signers)?;
 
-    finish_event(client, trusted, policy, request, signatures).await
+    finish_event(client, trusted, policy, request, authorization).await
 }
 
 /// Commits a credential, signing with `signers` and submitting it in one call.
@@ -388,9 +390,26 @@ pub async fn commit_credential(
     credential: CredentialHash,
 ) -> Result<u64, ClientError> {
     let request = prepare_commit_credential(client, id, credential).await?;
-    let signatures = sign_request(&request, signers)?;
+    let authorization = sign_control_request(&request, signers)?;
 
-    finish_event(client, trusted, policy, request, signatures).await
+    finish_event(client, trusted, policy, request, authorization).await
+}
+
+/// Commits a credential with an Ed25519 assertion key authorized by the issuer.
+pub async fn commit_credential_with_assertion(
+    client: &RpcClient,
+    trusted: &TrustedChain,
+    policy: &VerificationPolicy,
+    id: IdentityId,
+    signer: &SigningKey,
+    credential: CredentialHash,
+) -> Result<u64, ClientError> {
+    let request = prepare_commit_credential(client, id, credential).await?;
+    let key_id = derive_assertion_key_id(&public_key_of(signer))?;
+    let signature = Signature::from_ed25519_bytes(signer.sign(request.signing_target()).to_bytes());
+    let authorization = EventAuthorization::Assertion { key_id, signature };
+
+    finish_event(client, trusted, policy, request, authorization).await
 }
 
 /// Revokes a credential, signing with `signers` and submitting it in one call.
@@ -403,9 +422,9 @@ pub async fn revoke_credential(
     credential: CredentialHash,
 ) -> Result<u64, ClientError> {
     let request = prepare_revoke_credential(client, id, credential).await?;
-    let signatures = sign_request(&request, signers)?;
+    let authorization = sign_control_request(&request, signers)?;
 
-    finish_event(client, trusted, policy, request, signatures).await
+    finish_event(client, trusted, policy, request, authorization).await
 }
 
 /// Deactivates an identity, signing with `signers` and submitting it in one call.
@@ -417,16 +436,16 @@ pub async fn deactivate(
     signers: &[SigningKey],
 ) -> Result<u64, ClientError> {
     let request = prepare_deactivate(client, id).await?;
-    let signatures = sign_request(&request, signers)?;
+    let authorization = sign_control_request(&request, signers)?;
 
-    finish_event(client, trusted, policy, request, signatures).await
+    finish_event(client, trusted, policy, request, authorization).await
 }
 
-fn sign_request(
+fn sign_control_request(
     request: &EventRequest,
     signers: &[SigningKey],
-) -> Result<Vec<KeySignature>, ClientError> {
-    signers
+) -> Result<EventAuthorization, ClientError> {
+    let signatures = signers
         .iter()
         .map(|signer| {
             let public = public_key_of(signer);
@@ -436,7 +455,9 @@ fn sign_request(
 
             Ok(sign(index, signer, request.signing_target()))
         })
-        .collect()
+        .collect::<Result<_, ClientError>>()?;
+
+    Ok(EventAuthorization::Control { signatures })
 }
 
 enum Submission {
@@ -666,7 +687,8 @@ mod tests {
         let event_request = prepare_event(state.clone(), id, action)?;
         let event_signature = sign(0, &signer, event_request.signing_target());
 
-        let signed = SignedOrdinaryEvent::new(event_request.event.clone(), vec![event_signature])?;
+        let signed =
+            SignedOrdinaryEvent::new_control(event_request.event.clone(), vec![event_signature])?;
         let identity_event = SignedIdentityEvent::ordinary(signed);
         let expected_event = derive_signed_event_id(&identity_event)?;
         let next_state = apply_ordinary_event(&state, &identity_event)?;
@@ -733,6 +755,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_event_broadcasts_assertion_authorization() -> Result<()> {
+        let control = signing_key(0x11);
+        let assertion = signing_key(0x33);
+        let (inception, id) = anchor_testing::inception_event(&control, 0x22)?;
+        let genesis = apply_inception(&inception)?;
+        let credential = CredentialHash::from_bytes([0x44; 32]);
+        let action = IdentityAction::commit_credential(CommitCredential::new(credential));
+        let request = prepare_event(genesis, id, action)?;
+        let key_id = derive_assertion_key_id(&public_key_of(&assertion))?;
+        let signature =
+            Signature::from_ed25519_bytes(assertion.sign(request.signing_target()).to_bytes());
+        let authorization = EventAuthorization::Assertion { key_id, signature };
+        let event = SignedOrdinaryEvent::new(request.event().clone(), authorization.clone())?;
+        let tx = encode(&SignedIdentityEvent::ordinary(event))?;
+
+        let mut server = Server::new_async().await;
+        let broadcast = server
+            .mock("GET", "/broadcast_tx_commit")
+            .match_query(Matcher::UrlEncoded(
+                "tx".into(),
+                format!("0x{}", anchor_codec::hex::encode(&tx)),
+            ))
+            .with_body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": -1,
+                    "result": {
+                        "check_tx": { "code": 0, "log": "" },
+                        "tx_result": { "code": 0, "log": "" },
+                        "height": "7"
+                    }
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let client = RpcClient::new(server.url());
+
+        let height = finish_event(
+            &client,
+            &trusted_chain()?,
+            &permissive_policy(),
+            request,
+            authorization,
+        )
+        .await?;
+
+        assert_eq!(height, 7);
+        broadcast.assert_async().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn finish_event_propagates_a_genuine_rejection() -> Result<()> {
         let signer = signing_key(0x11);
         let (request, signature, id) = inception_request_and_id(&signer)?;
@@ -770,7 +845,9 @@ mod tests {
             &trusted_chain()?,
             &permissive_policy(),
             event_request,
-            vec![event_signature],
+            EventAuthorization::Control {
+                signatures: vec![event_signature],
+            },
         )
         .await;
 

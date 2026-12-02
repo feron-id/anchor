@@ -34,8 +34,10 @@ The control keys can authorize and revoke dedicated assertion keys. Anchor
 publishes these keys under `assertionMethod` in the DID document. Use separate
 key material for assertion, control, and device keys. The assertion method
 ID is derived from the public key and survives control-key rotation. Credential
-signers can use this ID as the JWT `kid`. Control keys still authorize
-on-ledger credential commitments and revocations.
+signers can use this ID as the JWT `kid`. An assertion key can also sign the
+on-ledger commitment for a credential. Anchor checks that the key is authorized
+immediately before the commitment in the identity's event sequence. Credential
+revocation requires control-key authorization.
 
 For routine assertion-key rollover, authorize a new key, switch signing to it,
 and leave the previous public key authorized until its credentials expire.

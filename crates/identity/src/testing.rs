@@ -62,7 +62,7 @@ pub(crate) fn ordinary_event(
         action,
     );
     let target = derive_event_signature_target(&event)?;
-    let signed = SignedOrdinaryEvent::new(event, vec![sign(0, signer, target.as_bytes())])?;
+    let signed = SignedOrdinaryEvent::new_control(event, vec![sign(0, signer, target.as_bytes())])?;
 
     Ok(SignedIdentityEvent::ordinary(signed))
 }

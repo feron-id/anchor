@@ -126,6 +126,134 @@ mod tests {
 
     use super::*;
 
+    fn assertion_event(
+        state: &IdentityState,
+        action: IdentityAction,
+        signer: &ed25519_dalek::SigningKey,
+    ) -> Result<SignedIdentityEvent> {
+        let event = crate::IdentityEvent::new(
+            *state.id(),
+            state.sequence().checked_next().unwrap(),
+            *state.latest_event(),
+            action,
+        );
+        let target = crate::derive_event_signature_target(&event)?;
+        let signature = *sign(0, signer, target.as_bytes()).signature();
+        let key_id = crate::derive_assertion_key_id(&control_key(signer))?;
+        let signed = crate::SignedOrdinaryEvent::new(
+            event,
+            crate::EventAuthorization::Assertion { key_id, signature },
+        )?;
+        Ok(SignedIdentityEvent::ordinary(signed))
+    }
+
+    fn credential_commitment() -> IdentityAction {
+        IdentityAction::commit_credential(crate::CommitCredential::new(
+            crate::CredentialHash::from_bytes([0x42; 32]),
+        ))
+    }
+
+    #[test]
+    fn assertion_commitment_requires_a_key_active_at_its_position() -> Result<()> {
+        let (control, genesis) = genesis_state(0x11)?;
+        let signer = signing_key(0x22);
+        let key = control_key(&signer);
+        let key_id = crate::derive_assertion_key_id(&key)?;
+
+        let unknown = assertion_event(&genesis, credential_commitment(), &signer)?;
+        assert!(matches!(
+            apply_ordinary_event(&genesis, &unknown),
+            Err(ApplyError::EventVerification(
+                EventVerificationError::AssertionKeyNotAuthorized
+            ))
+        ));
+
+        let authorize = ordinary_event(
+            &genesis,
+            IdentityAction::authorize_assertion_key(crate::AuthorizeAssertionKey::new(key)),
+            &control,
+        )?;
+        let active = apply_ordinary_event(&genesis, &authorize)?;
+        let wrong_signer = signing_key(0x33);
+        let wrong = assertion_event(&active, credential_commitment(), &wrong_signer)?;
+        let wrong = wrong.as_ordinary().unwrap();
+        let crate::EventAuthorization::Assertion { signature, .. } = wrong.authorization() else {
+            unreachable!("test helper creates assertion authorization");
+        };
+        let forged = SignedIdentityEvent::ordinary(crate::SignedOrdinaryEvent::new(
+            wrong.event().clone(),
+            crate::EventAuthorization::Assertion {
+                key_id,
+                signature: *signature,
+            },
+        )?);
+        assert!(matches!(
+            apply_ordinary_event(&active, &forged),
+            Err(ApplyError::EventVerification(
+                EventVerificationError::InvalidAssertionSignature
+            ))
+        ));
+
+        let commit = assertion_event(&active, credential_commitment(), &signer)?;
+        let commit = anchor_codec::decode(&anchor_codec::encode(&commit)?)?;
+        let committed = apply_ordinary_event(&active, &commit)?;
+        assert_eq!(committed.sequence(), Sequence::from_u64(2));
+        assert_eq!(committed.latest_event(), &derive_signed_event_id(&commit)?);
+
+        let revoke = ordinary_event(
+            &committed,
+            IdentityAction::revoke_assertion_key(crate::RevokeAssertionKey::new(key_id)),
+            &control,
+        )?;
+        let revoked = apply_ordinary_event(&committed, &revoke)?;
+        let after_revocation = assertion_event(&revoked, credential_commitment(), &signer)?;
+        assert!(matches!(
+            apply_ordinary_event(&revoked, &after_revocation),
+            Err(ApplyError::EventVerification(
+                EventVerificationError::AssertionKeyNotAuthorized
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn assertion_signatures_cannot_authorize_other_actions() -> Result<()> {
+        let (control, genesis) = genesis_state(0x11)?;
+        let signer = signing_key(0x22);
+        let key = control_key(&signer);
+        let key_id = crate::derive_assertion_key_id(&key)?;
+        let authorize = ordinary_event(
+            &genesis,
+            IdentityAction::authorize_assertion_key(crate::AuthorizeAssertionKey::new(key)),
+            &control,
+        )?;
+        let active = apply_ordinary_event(&genesis, &authorize)?;
+        let actions = [
+            IdentityAction::rotate_control(RotateControl::new(
+                active.control().clone(),
+                *active.commitment(),
+            )),
+            IdentityAction::authorize_device(AuthorizeDevice::new(key)),
+            IdentityAction::revoke_device(RevokeDevice::new(derive_device_id(&key)?)),
+            IdentityAction::authorize_assertion_key(crate::AuthorizeAssertionKey::new(key)),
+            IdentityAction::revoke_assertion_key(crate::RevokeAssertionKey::new(key_id)),
+            IdentityAction::deactivate(),
+            IdentityAction::revoke_credential(crate::RevokeCredential::new(
+                crate::CredentialHash::from_bytes([0x42; 32]),
+            )),
+        ];
+        for action in actions {
+            let event = assertion_event(&active, action, &signer)?;
+            assert!(matches!(
+                apply_ordinary_event(&active, &event),
+                Err(ApplyError::EventVerification(
+                    EventVerificationError::AssertionAuthorizationNotAllowed
+                ))
+            ));
+        }
+        Ok(())
+    }
+
     #[test]
     fn apply_ordinary_event_rejects_inception_event() -> Result<()> {
         let (signer, state) = genesis_state(0x11)?;

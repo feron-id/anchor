@@ -107,3 +107,88 @@ fn verify_complete_history(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use anchor_codec::{decode, encode};
+    use anchor_identity::{
+        ApplyError, AuthorizeAssertionKey, CommitCredential, CredentialHash, EventAuthorization,
+        EventVerificationError, IdentityAction, IdentityEvent, RevokeAssertionKey,
+        SignedOrdinaryEvent, derive_assertion_key_id, derive_event_signature_target,
+    };
+    use anchor_testing::{control_key, inception_event, sign, signing_key};
+    use anyhow::{Context, Result};
+
+    use super::*;
+
+    #[test]
+    fn replay_checks_assertion_authorization_at_each_event() -> Result<()> {
+        let control = signing_key(0x11);
+        let assertion = signing_key(0x33);
+        let public_key = control_key(&assertion);
+        let key_id = derive_assertion_key_id(&public_key)?;
+        let (inception, id) = inception_event(&control, 0x22)?;
+        let genesis = apply_inception(&inception)?;
+
+        let next_event = |state: &IdentityState, action| -> Result<_> {
+            let sequence = state
+                .sequence()
+                .checked_next()
+                .context("sequence exhausted")?;
+            Ok(IdentityEvent::new(
+                id,
+                sequence,
+                *state.latest_event(),
+                action,
+            ))
+        };
+        let control_event = |state, action| -> Result<_> {
+            let event = next_event(state, action)?;
+            let target = derive_event_signature_target(&event)?;
+            let signed = SignedOrdinaryEvent::new_control(
+                event,
+                vec![sign(0, &control, target.as_bytes())],
+            )?;
+            Ok(SignedIdentityEvent::ordinary(signed))
+        };
+        let assertion_commitment = |state| -> Result<_> {
+            let action = IdentityAction::commit_credential(CommitCredential::new(
+                CredentialHash::from_bytes([0x44; 32]),
+            ));
+            let event = next_event(state, action)?;
+            let target = derive_event_signature_target(&event)?;
+            let signature = *sign(0, &assertion, target.as_bytes()).signature();
+            let signed = SignedOrdinaryEvent::new(
+                event,
+                EventAuthorization::Assertion { key_id, signature },
+            )?;
+            let bytes = encode(&SignedIdentityEvent::ordinary(signed))?;
+            Ok(decode::<SignedIdentityEvent>(&bytes)?)
+        };
+
+        let authorize = control_event(
+            &genesis,
+            IdentityAction::authorize_assertion_key(AuthorizeAssertionKey::new(public_key)),
+        )?;
+        let active = apply_ordinary_event(&genesis, &authorize)?;
+        let commit = assertion_commitment(&active)?;
+        let committed = apply_ordinary_event(&active, &commit)?;
+        let revoke = control_event(
+            &committed,
+            IdentityAction::revoke_assertion_key(RevokeAssertionKey::new(key_id)),
+        )?;
+        let revoked = apply_ordinary_event(&committed, &revoke)?;
+        let mut events = vec![inception, authorize, commit, revoke];
+        verify_complete_history(id, &revoked, &events)?;
+
+        events.push(assertion_commitment(&revoked)?);
+        assert!(matches!(
+            verify_complete_history(id, &revoked, &events),
+            Err(ClientError::InvalidHistory {
+                sequence,
+                source: ApplyError::EventVerification(EventVerificationError::AssertionKeyNotAuthorized),
+            }) if sequence == Sequence::from_u64(4)
+        ));
+        Ok(())
+    }
+}

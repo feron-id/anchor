@@ -335,9 +335,9 @@ fn signed_identity_event_from(fields: &SignedIdentityEventFields) -> Result<Sign
             let event = fields.event.as_ref().context("missing event")?;
             let event = identity_event_from(event)?;
 
-            Ok(SignedIdentityEvent::ordinary(SignedOrdinaryEvent::new(
-                event, signatures,
-            )?))
+            Ok(SignedIdentityEvent::ordinary(
+                SignedOrdinaryEvent::new_control(event, signatures)?,
+            ))
         }
         "inception" => {
             let configuration = fields

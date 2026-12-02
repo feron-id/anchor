@@ -5,8 +5,8 @@ use anchor_codec::{
 use minicbor::Encoder;
 
 use crate::{
-    DecodeIdentityError, EVENT_VERSION, EventId, IdentityAction, IdentityId, KeySet, KeySignature,
-    KeySignatureListError, Sequence, SignedInception,
+    AssertionKeyId, DecodeIdentityError, EVENT_VERSION, EventId, IdentityAction, IdentityId,
+    KeySet, KeySignature, KeySignatureListError, Sequence, Signature, SignedInception,
 };
 
 pub(crate) const INCEPTION_EVENT_TAG: u16 = 0;
@@ -98,47 +98,49 @@ impl DecodeValue for IdentityEvent {
     }
 }
 
+const CONTROL_AUTHORIZATION_TAG: u16 = 0;
+const ASSERTION_AUTHORIZATION_TAG: u16 = 1;
+
+/// The signatures used to authorize an ordinary event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventAuthorization {
+    Control {
+        signatures: Vec<KeySignature>,
+    },
+    Assertion {
+        key_id: AssertionKeyId,
+        signature: Signature,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedOrdinaryEvent {
     event: IdentityEvent,
-    signatures: Vec<KeySignature>,
+    authorization: EventAuthorization,
 }
 
 impl SignedOrdinaryEvent {
-    /// Pairs an ordinary event with its control-key signatures, validating their key-index ordering.
+    /// Pairs an event with its authorization, validating any control signature list.
     pub fn new(
+        event: IdentityEvent,
+        authorization: EventAuthorization,
+    ) -> Result<Self, KeySignatureListError> {
+        if let EventAuthorization::Control { signatures } = &authorization {
+            validate_control_signatures(signatures)?;
+        }
+
+        Ok(Self {
+            event,
+            authorization,
+        })
+    }
+
+    /// Pairs an event with control signatures in strictly increasing key-index order.
+    pub fn new_control(
         event: IdentityEvent,
         signatures: Vec<KeySignature>,
     ) -> Result<Self, KeySignatureListError> {
-        if signatures.len() > KeySet::MAX_KEYS {
-            return Err(KeySignatureListError::TooManySignatures {
-                maximum: KeySet::MAX_KEYS,
-                actual: signatures.len(),
-            });
-        }
-
-        let mut previous = None;
-
-        for signature in &signatures {
-            if let Some(previous) = previous {
-                if signature.key_index() == previous {
-                    return Err(KeySignatureListError::DuplicateKeyIndex {
-                        index: signature.key_index(),
-                    });
-                }
-
-                if signature.key_index() < previous {
-                    return Err(KeySignatureListError::UnorderedKeyIndex {
-                        previous,
-                        actual: signature.key_index(),
-                    });
-                }
-            }
-
-            previous = Some(signature.key_index());
-        }
-
-        Ok(Self { event, signatures })
+        Self::new(event, EventAuthorization::Control { signatures })
     }
 
     /// Returns the event.
@@ -146,20 +148,64 @@ impl SignedOrdinaryEvent {
         &self.event
     }
 
-    /// Returns the control-key signatures over the event.
-    pub fn signatures(&self) -> &[KeySignature] {
-        &self.signatures
+    /// Returns the event's authorization.
+    pub const fn authorization(&self) -> &EventAuthorization {
+        &self.authorization
     }
+}
+
+fn validate_control_signatures(signatures: &[KeySignature]) -> Result<(), KeySignatureListError> {
+    if signatures.len() > KeySet::MAX_KEYS {
+        return Err(KeySignatureListError::TooManySignatures {
+            maximum: KeySet::MAX_KEYS,
+            actual: signatures.len(),
+        });
+    }
+
+    let mut previous = None;
+
+    for signature in signatures {
+        if let Some(previous) = previous {
+            if signature.key_index() == previous {
+                return Err(KeySignatureListError::DuplicateKeyIndex {
+                    index: signature.key_index(),
+                });
+            }
+
+            if signature.key_index() < previous {
+                return Err(KeySignatureListError::UnorderedKeyIndex {
+                    previous,
+                    actual: signature.key_index(),
+                });
+            }
+        }
+
+        previous = Some(signature.key_index());
+    }
+
+    Ok(())
 }
 
 impl EncodeValue for SignedOrdinaryEvent {
     fn encode_value(&self, encoder: &mut Encoder<Vec<u8>>) -> Result<(), EncodeError> {
         encoder.array(2)?;
         self.event().encode_value(encoder)?;
-        encoder.array(self.signatures().len() as u64)?;
+        encoder.array(2)?;
 
-        for signature in self.signatures() {
-            signature.encode_value(encoder)?;
+        match self.authorization() {
+            EventAuthorization::Control { signatures } => {
+                encoder.u16(CONTROL_AUTHORIZATION_TAG)?;
+                encoder.array(signatures.len() as u64)?;
+                for signature in signatures {
+                    signature.encode_value(encoder)?;
+                }
+            }
+            EventAuthorization::Assertion { key_id, signature } => {
+                encoder.u16(ASSERTION_AUTHORIZATION_TAG)?;
+                encoder.array(2)?;
+                key_id.encode_value(encoder)?;
+                signature.encode_value(encoder)?;
+            }
         }
 
         Ok(())
@@ -171,18 +217,30 @@ impl DecodeValue for SignedOrdinaryEvent {
 
     fn decode_value(decoder: &mut minicbor::Decoder<'_>) -> Result<Self, Self::Error> {
         require_array_length(decoder, 2)?;
-
         let event = IdentityEvent::decode_value(decoder)?;
-        let signature_count = read_bounded_array_length(decoder, KeySet::MAX_KEYS)?;
-        let mut signatures = Vec::with_capacity(signature_count as usize);
+        require_array_length(decoder, 2)?;
+        let tag = decoder.u16().map_err(DecodeError::from)?;
 
-        for _ in 0..signature_count {
-            let signature = KeySignature::decode_value(decoder)?;
+        let authorization = match tag {
+            CONTROL_AUTHORIZATION_TAG => {
+                let count = read_bounded_array_length(decoder, KeySet::MAX_KEYS)?;
+                let mut signatures = Vec::with_capacity(count as usize);
+                for _ in 0..count {
+                    signatures.push(KeySignature::decode_value(decoder)?);
+                }
+                EventAuthorization::Control { signatures }
+            }
+            ASSERTION_AUTHORIZATION_TAG => {
+                require_array_length(decoder, 2)?;
+                EventAuthorization::Assertion {
+                    key_id: AssertionKeyId::decode_value(decoder)?,
+                    signature: Signature::decode_value(decoder)?,
+                }
+            }
+            actual => return Err(DecodeError::UnsupportedTag { actual }.into()),
+        };
 
-            signatures.push(signature);
-        }
-
-        Ok(Self::new(event, signatures)?)
+        Ok(Self::new(event, authorization)?)
     }
 }
 
@@ -340,7 +398,7 @@ mod tests {
     fn signed_ordinary_event_rejects_too_many_signatures() -> Result<()> {
         let signatures = vec![signature(0); KeySet::MAX_KEYS + 1];
 
-        let result = SignedOrdinaryEvent::new(identity_event()?, signatures);
+        let result = SignedOrdinaryEvent::new_control(identity_event()?, signatures);
 
         assert!(matches!(
             result,
@@ -355,7 +413,8 @@ mod tests {
 
     #[test]
     fn signed_ordinary_event_rejects_duplicate_key_index() -> Result<()> {
-        let result = SignedOrdinaryEvent::new(identity_event()?, vec![signature(0), signature(0)]);
+        let result =
+            SignedOrdinaryEvent::new_control(identity_event()?, vec![signature(0), signature(0)]);
 
         assert!(matches!(
             result,
@@ -367,7 +426,8 @@ mod tests {
 
     #[test]
     fn signed_ordinary_event_rejects_unordered_key_index() -> Result<()> {
-        let result = SignedOrdinaryEvent::new(identity_event()?, vec![signature(1), signature(0)]);
+        let result =
+            SignedOrdinaryEvent::new_control(identity_event()?, vec![signature(1), signature(0)]);
 
         assert!(matches!(
             result,
@@ -382,7 +442,8 @@ mod tests {
 
     #[test]
     fn signed_ordinary_event_round_trips() -> Result<()> {
-        let value = SignedOrdinaryEvent::new(identity_event()?, vec![signature(0), signature(1)])?;
+        let value =
+            SignedOrdinaryEvent::new_control(identity_event()?, vec![signature(0), signature(1)])?;
         let bytes = encode(&value)?;
 
         assert_eq!(decode::<SignedOrdinaryEvent>(&bytes)?, value);
@@ -395,6 +456,8 @@ mod tests {
         let mut encoder = Encoder::new(Vec::new());
         encoder.array(2)?;
         identity_event()?.encode_value(&mut encoder)?;
+        encoder.array(2)?;
+        encoder.u16(CONTROL_AUTHORIZATION_TAG)?;
         encoder.array(2)?;
         signature(0).encode_value(&mut encoder)?;
         signature(0).encode_value(&mut encoder)?;
@@ -425,7 +488,7 @@ mod tests {
 
     #[test]
     fn signed_identity_event_round_trips_ordinary() -> Result<()> {
-        let signed = SignedOrdinaryEvent::new(identity_event()?, vec![signature(0)])?;
+        let signed = SignedOrdinaryEvent::new_control(identity_event()?, vec![signature(0)])?;
         let value = SignedIdentityEvent::ordinary(signed);
         let bytes = encode(&value)?;
 

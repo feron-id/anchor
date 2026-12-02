@@ -72,7 +72,7 @@ mod tests {
             EventId::from_bytes([2; 32]),
             IdentityAction::deactivate(),
         );
-        let ordinary = SignedOrdinaryEvent::new(identity_event, Vec::new())?;
+        let ordinary = SignedOrdinaryEvent::new_control(identity_event, Vec::new())?;
         let event = SignedIdentityEvent::ordinary(ordinary);
 
         let result = apply_inception(&event);

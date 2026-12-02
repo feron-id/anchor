@@ -56,7 +56,7 @@ pub fn derive_inception_signature_target(
     Ok(InceptionSignatureTarget::from_bytes(hash))
 }
 
-/// Derives the target bytes an ordinary event's control keys must sign.
+/// Derives the target bytes an ordinary event's authorizing keys must sign.
 pub fn derive_event_signature_target(
     event: &IdentityEvent,
 ) -> Result<EventSignatureTarget, EncodeError> {

@@ -163,7 +163,8 @@ mod tests {
             IdentityAction::authorize_device(AuthorizeDevice::new(device_key)),
         );
         let target = derive_event_signature_target(&event)?;
-        let signed = SignedOrdinaryEvent::new(event, vec![sign(0, &signer, target.as_bytes())])?;
+        let signed =
+            SignedOrdinaryEvent::new_control(event, vec![sign(0, &signer, target.as_bytes())])?;
         let state = apply_ordinary_event(&state, &SignedIdentityEvent::ordinary(signed))?;
         let did = to_did(state.id());
 
@@ -227,7 +228,7 @@ mod tests {
             );
             let target = derive_event_signature_target(&event)?;
             let signed =
-                SignedOrdinaryEvent::new(event, vec![sign(0, &signer, target.as_bytes())])?;
+                SignedOrdinaryEvent::new_control(event, vec![sign(0, &signer, target.as_bytes())])?;
             state = apply_ordinary_event(&state, &SignedIdentityEvent::ordinary(signed))?;
 
             let document = build_document(&did, &state);
