@@ -66,7 +66,10 @@ pub fn verify_signed_ordinary_event(
             verify_key_signatures(control, target.as_bytes(), signatures)?;
         }
         EventAuthorization::Assertion { key_id, signature } => {
-            if !matches!(event.action(), IdentityAction::CommitCredential(_)) {
+            if !matches!(
+                event.action(),
+                IdentityAction::CommitCredential(_) | IdentityAction::RevokeCredential(_)
+            ) {
                 return Err(EventVerificationError::AssertionAuthorizationNotAllowed);
             }
 

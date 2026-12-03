@@ -27,7 +27,7 @@ pub fn apply_ordinary_event(
                 return Err(ApplyError::CommitmentMismatch);
             }
 
-            IdentityState::from_parts(
+            return Ok(IdentityState::from_parts(
                 id,
                 sequence,
                 latest_event,
@@ -35,7 +35,7 @@ pub fn apply_ordinary_event(
                 *rotation.commitment(),
                 Vec::new(),
                 state.is_deactivated(),
-            )
+            )?);
         }
         IdentityAction::AuthorizeDevice(authorization) => {
             let key = *authorization.key();
@@ -238,9 +238,6 @@ mod tests {
             IdentityAction::authorize_assertion_key(crate::AuthorizeAssertionKey::new(key)),
             IdentityAction::revoke_assertion_key(crate::RevokeAssertionKey::new(key_id)),
             IdentityAction::deactivate(),
-            IdentityAction::revoke_credential(crate::RevokeCredential::new(
-                crate::CredentialHash::from_bytes([0x42; 32]),
-            )),
         ];
         for action in actions {
             let event = assertion_event(&active, action, &signer)?;
@@ -379,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn control_rotation_clears_devices_and_preserves_assertion_keys() -> Result<()> {
+    fn control_rotation_clears_devices_and_assertion_keys() -> Result<()> {
         let current_signer = signing_key(0x11);
         let next_signer = signing_key(0x55);
         let control = KeySet::new(1, vec![control_key(&current_signer)])?;
@@ -434,9 +431,35 @@ mod tests {
         assert_eq!(*next.commitment(), new_commitment);
         assert!(next.devices().is_empty());
         assert_eq!(next.sequence(), Sequence::from_u64(3));
-        assert_eq!(next.assertion_keys(), state.assertion_keys());
+        assert!(next.assertion_keys().is_empty());
         let bytes = anchor_codec::encode(&next)?;
         assert_eq!(anchor_codec::decode::<IdentityState>(&bytes)?, next);
+
+        let credential_revocation = IdentityAction::revoke_credential(
+            crate::RevokeCredential::new(crate::CredentialHash::from_bytes([0x42; 32])),
+        );
+        for action in [credential_commitment(), credential_revocation.clone()] {
+            let event = assertion_event(&next, action, &assertion_signer)?;
+            assert!(matches!(
+                apply_ordinary_event(&next, &event),
+                Err(ApplyError::EventVerification(
+                    EventVerificationError::AssertionKeyNotAuthorized
+                ))
+            ));
+        }
+        let cleanup = ordinary_event(&next, credential_revocation.clone(), &next_signer)?;
+        apply_ordinary_event(&next, &cleanup)?;
+
+        let authorize = ordinary_event(
+            &next,
+            IdentityAction::authorize_assertion_key(crate::AuthorizeAssertionKey::new(
+                assertion_key,
+            )),
+            &next_signer,
+        )?;
+        let next = apply_ordinary_event(&next, &authorize)?;
+        let revocation = assertion_event(&next, credential_revocation, &assertion_signer)?;
+        let next = apply_ordinary_event(&next, &revocation)?;
 
         let action = IdentityAction::revoke_assertion_key(crate::RevokeAssertionKey::new(key_id));
         let unauthorized = ordinary_event(&next, action.clone(), &assertion_signer)?;

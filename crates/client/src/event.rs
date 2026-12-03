@@ -99,6 +99,38 @@ impl EventRequest {
             .position(|candidate| candidate == key)
             .map(|index| index as u16)
     }
+
+    /// Signs this request with the supplied Ed25519 control keys.
+    pub fn sign_with_control(
+        &self,
+        signers: &[SigningKey],
+    ) -> Result<EventAuthorization, ClientError> {
+        let signatures = signers
+            .iter()
+            .map(|signer| {
+                let public = public_key_of(signer);
+                let index = self
+                    .key_index(&public)
+                    .ok_or(ClientError::KeyNotInControlSet(public))?;
+
+                Ok(sign(index, signer, self.signing_target()))
+            })
+            .collect::<Result<_, ClientError>>()?;
+
+        Ok(EventAuthorization::Control { signatures })
+    }
+
+    /// Signs this request with an Ed25519 assertion key.
+    pub fn sign_with_assertion(
+        &self,
+        signer: &SigningKey,
+    ) -> Result<EventAuthorization, ClientError> {
+        let key_id = derive_assertion_key_id(&public_key_of(signer))?;
+        let signature =
+            Signature::from_ed25519_bytes(signer.sign(self.signing_target()).to_bytes());
+
+        Ok(EventAuthorization::Assertion { key_id, signature })
+    }
 }
 
 /// Fetches an identity's current state and builds a control-rotation event ready for signing.
@@ -315,7 +347,7 @@ pub async fn rotate_control(
     )
     .await?;
 
-    let authorization = sign_control_request(&request, signers)?;
+    let authorization = request.sign_with_control(signers)?;
 
     finish_event(client, trusted, policy, request, authorization).await
 }
@@ -330,7 +362,7 @@ pub async fn authorize_device(
     device_key: PublicKey,
 ) -> Result<u64, ClientError> {
     let request = prepare_authorize_device(client, id, device_key).await?;
-    let authorization = sign_control_request(&request, signers)?;
+    let authorization = request.sign_with_control(signers)?;
 
     finish_event(client, trusted, policy, request, authorization).await
 }
@@ -345,7 +377,7 @@ pub async fn revoke_device(
     device_id: DeviceId,
 ) -> Result<u64, ClientError> {
     let request = prepare_revoke_device(client, id, device_id).await?;
-    let authorization = sign_control_request(&request, signers)?;
+    let authorization = request.sign_with_control(signers)?;
 
     finish_event(client, trusted, policy, request, authorization).await
 }
@@ -360,7 +392,7 @@ pub async fn authorize_assertion_key(
     assertion_key: PublicKey,
 ) -> Result<u64, ClientError> {
     let request = prepare_authorize_assertion_key(client, id, assertion_key).await?;
-    let authorization = sign_control_request(&request, signers)?;
+    let authorization = request.sign_with_control(signers)?;
 
     finish_event(client, trusted, policy, request, authorization).await
 }
@@ -375,7 +407,7 @@ pub async fn revoke_assertion_key(
     assertion_key_id: AssertionKeyId,
 ) -> Result<u64, ClientError> {
     let request = prepare_revoke_assertion_key(client, id, assertion_key_id).await?;
-    let authorization = sign_control_request(&request, signers)?;
+    let authorization = request.sign_with_control(signers)?;
 
     finish_event(client, trusted, policy, request, authorization).await
 }
@@ -390,7 +422,7 @@ pub async fn commit_credential(
     credential: CredentialHash,
 ) -> Result<u64, ClientError> {
     let request = prepare_commit_credential(client, id, credential).await?;
-    let authorization = sign_control_request(&request, signers)?;
+    let authorization = request.sign_with_control(signers)?;
 
     finish_event(client, trusted, policy, request, authorization).await
 }
@@ -405,9 +437,7 @@ pub async fn commit_credential_with_assertion(
     credential: CredentialHash,
 ) -> Result<u64, ClientError> {
     let request = prepare_commit_credential(client, id, credential).await?;
-    let key_id = derive_assertion_key_id(&public_key_of(signer))?;
-    let signature = Signature::from_ed25519_bytes(signer.sign(request.signing_target()).to_bytes());
-    let authorization = EventAuthorization::Assertion { key_id, signature };
+    let authorization = request.sign_with_assertion(signer)?;
 
     finish_event(client, trusted, policy, request, authorization).await
 }
@@ -422,7 +452,22 @@ pub async fn revoke_credential(
     credential: CredentialHash,
 ) -> Result<u64, ClientError> {
     let request = prepare_revoke_credential(client, id, credential).await?;
-    let authorization = sign_control_request(&request, signers)?;
+    let authorization = request.sign_with_control(signers)?;
+
+    finish_event(client, trusted, policy, request, authorization).await
+}
+
+/// Revokes a credential with an Ed25519 assertion key authorized by the issuer.
+pub async fn revoke_credential_with_assertion(
+    client: &RpcClient,
+    trusted: &TrustedChain,
+    policy: &VerificationPolicy,
+    id: IdentityId,
+    signer: &SigningKey,
+    credential: CredentialHash,
+) -> Result<u64, ClientError> {
+    let request = prepare_revoke_credential(client, id, credential).await?;
+    let authorization = request.sign_with_assertion(signer)?;
 
     finish_event(client, trusted, policy, request, authorization).await
 }
@@ -436,28 +481,9 @@ pub async fn deactivate(
     signers: &[SigningKey],
 ) -> Result<u64, ClientError> {
     let request = prepare_deactivate(client, id).await?;
-    let authorization = sign_control_request(&request, signers)?;
+    let authorization = request.sign_with_control(signers)?;
 
     finish_event(client, trusted, policy, request, authorization).await
-}
-
-fn sign_control_request(
-    request: &EventRequest,
-    signers: &[SigningKey],
-) -> Result<EventAuthorization, ClientError> {
-    let signatures = signers
-        .iter()
-        .map(|signer| {
-            let public = public_key_of(signer);
-            let index = request
-                .key_index(&public)
-                .ok_or(ClientError::KeyNotInControlSet(public))?;
-
-            Ok(sign(index, signer, request.signing_target()))
-        })
-        .collect::<Result<_, ClientError>>()?;
-
-    Ok(EventAuthorization::Control { signatures })
 }
 
 enum Submission {

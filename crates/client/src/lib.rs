@@ -13,7 +13,7 @@ pub use event::{
     prepare_authorize_assertion_key, prepare_authorize_device, prepare_commit_credential,
     prepare_deactivate, prepare_inception, prepare_revoke_assertion_key, prepare_revoke_credential,
     prepare_revoke_device, prepare_rotate_control, revoke_assertion_key, revoke_credential,
-    revoke_device, rotate_control,
+    revoke_credential_with_assertion, revoke_device, rotate_control,
 };
 pub use history::{HistoryResult, history};
 pub use query::{QueryResult, query};

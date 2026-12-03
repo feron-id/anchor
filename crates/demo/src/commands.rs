@@ -8,7 +8,7 @@ use anchor_identity::{
 };
 use ed25519_dalek::SigningKey;
 
-use crate::{error::CliError, keys, output};
+use crate::{CredentialArgs, error::CliError, keys, output};
 
 /// Generates a signing key and writes its hex seed to `path`.
 pub fn keygen(path: &Path, force: bool) -> Result<(), CliError> {
@@ -369,48 +369,37 @@ pub async fn revoke_assertion_key(
     Ok(())
 }
 
-/// Commits a credential hash to an identity.
-pub async fn commit_credential(
-    node: &str,
-    genesis_path: &Path,
-    policy: &VerificationPolicy,
-    id_hex: &str,
-    key_paths: &[PathBuf],
-    credential_hex: &str,
-) -> Result<(), CliError> {
-    let id = parse_identity_id(id_hex)?;
-    let signers = load_keys(key_paths)?;
-    let credential = parse_credential_hash(credential_hex)?;
-
-    let client = RpcClient::new(node);
-    let trusted = load_trusted_chain(genesis_path)?;
-    let height =
-        anchor_client::commit_credential(&client, &trusted, policy, id, &signers, credential)
-            .await?;
-
-    output::success(&format!("committed at height {height}"));
-
-    Ok(())
+pub(crate) enum CredentialAction {
+    Commit,
+    Revoke,
 }
 
-/// Revokes a previously committed credential from an identity.
-pub async fn revoke_credential(
+/// Submits a credential event signed by control keys or an assertion key.
+pub(crate) async fn submit_credential(
     node: &str,
-    genesis_path: &Path,
-    policy: &VerificationPolicy,
-    id_hex: &str,
-    key_paths: &[PathBuf],
-    credential_hex: &str,
+    args: &CredentialArgs,
+    action: CredentialAction,
 ) -> Result<(), CliError> {
-    let id = parse_identity_id(id_hex)?;
-    let signers = load_keys(key_paths)?;
-    let credential = parse_credential_hash(credential_hex)?;
-
+    let id = parse_identity_id(&args.id)?;
+    let credential = parse_credential_hash(&args.credential)?;
     let client = RpcClient::new(node);
-    let trusted = load_trusted_chain(genesis_path)?;
+    let trusted = load_trusted_chain(&args.verification.genesis)?;
+    let policy = args.verification.policy();
+
+    let request = match action {
+        CredentialAction::Commit => {
+            anchor_client::prepare_commit_credential(&client, id, credential).await?
+        }
+        CredentialAction::Revoke => {
+            anchor_client::prepare_revoke_credential(&client, id, credential).await?
+        }
+    };
+    let authorization = match args.assertion_key.as_deref() {
+        Some(path) => request.sign_with_assertion(&keys::load(path)?)?,
+        None => request.sign_with_control(&load_keys(&args.keys)?)?,
+    };
     let height =
-        anchor_client::revoke_credential(&client, &trusted, policy, id, &signers, credential)
-            .await?;
+        anchor_client::finish_event(&client, &trusted, &policy, request, authorization).await?;
 
     output::success(&format!("committed at height {height}"));
 

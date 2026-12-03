@@ -109,24 +109,8 @@ enum Command {
         #[command(flatten)]
         verification: VerificationArgs,
     },
-    CommitCredential {
-        id: String,
-        #[arg(long = "key", required = true)]
-        keys: Vec<PathBuf>,
-        #[arg(long)]
-        credential: String,
-        #[command(flatten)]
-        verification: VerificationArgs,
-    },
-    RevokeCredential {
-        id: String,
-        #[arg(long = "key", required = true)]
-        keys: Vec<PathBuf>,
-        #[arg(long)]
-        credential: String,
-        #[command(flatten)]
-        verification: VerificationArgs,
-    },
+    CommitCredential(CredentialArgs),
+    RevokeCredential(CredentialArgs),
     Deactivate {
         id: String,
         #[arg(long = "key", required = true)]
@@ -134,6 +118,19 @@ enum Command {
         #[command(flatten)]
         verification: VerificationArgs,
     },
+}
+
+#[derive(Args)]
+struct CredentialArgs {
+    id: String,
+    #[arg(long = "key", required_unless_present = "assertion_key")]
+    keys: Vec<PathBuf>,
+    #[arg(long, conflicts_with = "keys")]
+    assertion_key: Option<PathBuf>,
+    #[arg(long)]
+    credential: String,
+    #[command(flatten)]
+    verification: VerificationArgs,
 }
 
 #[derive(Args)]
@@ -291,39 +288,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             )
             .await
         }
-        Command::CommitCredential {
-            id,
-            keys,
-            credential,
-            verification,
-        } => {
-            let policy = verification.policy();
-            commands::commit_credential(
-                &cli.node,
-                &verification.genesis,
-                &policy,
-                &id,
-                &keys,
-                &credential,
-            )
-            .await
+        Command::CommitCredential(args) => {
+            commands::submit_credential(&cli.node, &args, commands::CredentialAction::Commit).await
         }
-        Command::RevokeCredential {
-            id,
-            keys,
-            credential,
-            verification,
-        } => {
-            let policy = verification.policy();
-            commands::revoke_credential(
-                &cli.node,
-                &verification.genesis,
-                &policy,
-                &id,
-                &keys,
-                &credential,
-            )
-            .await
+        Command::RevokeCredential(args) => {
+            commands::submit_credential(&cli.node, &args, commands::CredentialAction::Revoke).await
         }
         Command::Deactivate {
             id,

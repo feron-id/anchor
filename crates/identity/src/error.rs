@@ -94,7 +94,7 @@ pub enum EventVerificationError {
     UnexpectedSequence,
     #[error("event previous ID does not match current state")]
     PreviousMismatch,
-    #[error("assertion authorization is only allowed for credential commitments")]
+    #[error("assertion authorization is only allowed for credential commitments and revocations")]
     AssertionAuthorizationNotAllowed,
     #[error("assertion key is not authorized in the current state")]
     AssertionKeyNotAuthorized,
