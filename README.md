@@ -26,4 +26,4 @@ See the [demo](./crates/demo/README.md) for usage.
 
 **Early-stage.**
 
-⊹ [feron.id](https://feron.id) ◎ [Charter](https://github.com/feron-id/charter)
+⊹ [feron.id](https://feron.id) ◎ [Charter](https://github.com/feron-id/charter) ◎ [Feron ID](https://github.com/feron-id/app)
