@@ -20,6 +20,8 @@ pub enum StorageError {
     NonSequentialCommit { expected: u64, actual: u64 },
     #[error("identity {id:?} already has an event at sequence {sequence:?}")]
     EventAlreadyStored { id: IdentityId, sequence: Sequence },
+    #[error("first credential commitment is missing its preceding issuer state")]
+    MissingCredentialSigningState,
 }
 
 macro_rules! convert_redb_errors {

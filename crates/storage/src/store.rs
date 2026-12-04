@@ -3,11 +3,17 @@ use std::{collections::BTreeMap, path::Path, sync::Mutex};
 use anchor_codec::{decode, encode};
 use anchor_commitment::{Height, Jmt};
 use anchor_identity::{
-    IdentityId, IdentityState, Sequence, SignedIdentityEvent, derive_identity_id,
+    IdentityAction, IdentityId, IdentityState, Sequence, SignedIdentityEvent, derive_identity_id,
 };
-use anchor_proof::IdentityStateProof;
+use anchor_proof::{
+    CredentialSigningStateProof, CredentialStatus, CredentialStatusProof, CredentialStatusQuery,
+    IdentityStateProof,
+};
 use anchor_state::LedgerState;
-use jmt::{KeyHash, RootHash, storage::TreeUpdateBatch};
+use jmt::{
+    KeyHash, RootHash,
+    storage::{TreeReader, TreeUpdateBatch},
+};
 use redb::{Database, ReadableDatabase, ReadableTable};
 
 use crate::{
@@ -84,9 +90,11 @@ impl LedgerStore {
         &self,
         height: Height,
         changed: &BTreeMap<IdentityId, IdentityState>,
+        events: &[SignedIdentityEvent],
+        signing_states: &BTreeMap<CredentialStatusQuery, IdentityState>,
     ) -> Result<(RootHash, TreeUpdateBatch), StorageError> {
-        let expected = self
-            .height()?
+        let previous = self.height()?;
+        let expected = previous
             .checked_add(1)
             .expect("ledger height overflowed u64");
 
@@ -97,19 +105,78 @@ impl LedgerStore {
             });
         }
 
-        Ok(Jmt::new(self).put_value_set(value_set(changed)?, height.as_u64())?)
+        let mut values = value_set(changed)?;
+        values.extend(self.credential_updates(previous, events, signing_states)?);
+        Ok(Jmt::new(self).put_value_set(values, height.as_u64())?)
     }
 
-    /// Durably writes changed identities and their events at `height`, advancing the ledger by one block.
+    fn credential_updates(
+        &self,
+        previous: u64,
+        events: &[SignedIdentityEvent],
+        signing_states: &BTreeMap<CredentialStatusQuery, IdentityState>,
+    ) -> Result<ValueSet, StorageError> {
+        let mut updates = BTreeMap::new();
+
+        for signed in events {
+            let SignedIdentityEvent::Ordinary(signed) = signed else {
+                continue;
+            };
+            let event = signed.event();
+            let query = match event.action() {
+                IdentityAction::CommitCredential(action) => {
+                    CredentialStatusQuery::new(*event.identity(), *action.credential())
+                }
+                IdentityAction::RevokeCredential(action) => {
+                    let query = CredentialStatusQuery::new(*event.identity(), *action.credential());
+                    updates.insert(query.key(), CredentialStatus::Revoked.value().to_vec());
+                    continue;
+                }
+                _ => continue,
+            };
+
+            let state_key = query.signing_state_key();
+            if !updates.contains_key(&state_key)
+                && self.get_value_option(previous, state_key)?.is_none()
+            {
+                let state = signing_states
+                    .get(&query)
+                    .filter(|state| {
+                        state.id() == event.identity()
+                            && state.latest_event() == event.previous()
+                            && state.sequence().checked_next() == Some(event.sequence())
+                    })
+                    .ok_or(StorageError::MissingCredentialSigningState)?;
+                updates.insert(state_key, encode(state)?);
+            }
+
+            // Preserve earlier revocations.
+            let status_key = query.key();
+            if !updates.contains_key(&status_key)
+                && self.get_value_option(previous, status_key)?.is_none()
+            {
+                updates.insert(status_key, CredentialStatus::Active.value().to_vec());
+            }
+        }
+
+        Ok(updates
+            .into_iter()
+            .map(|(key, value)| (key, Some(value)))
+            .collect())
+    }
+
+    /// Commits identity updates and accepted events in block order.
+    /// Signing states precede each credential's first commitment in the block.
     pub fn commit(
         &self,
         height: Height,
         changed: &BTreeMap<IdentityId, IdentityState>,
         events: &[SignedIdentityEvent],
+        signing_states: &BTreeMap<CredentialStatusQuery, IdentityState>,
     ) -> Result<RootHash, StorageError> {
         let _guard = self.write_lock.lock().expect("write lock poisoned");
 
-        let (root, batch) = self.checked_update(height, changed)?;
+        let (root, batch) = self.checked_update(height, changed, events, signing_states)?;
 
         let write = self.database.begin_write()?;
 
@@ -171,13 +238,15 @@ impl LedgerStore {
         }
     }
 
-    /// Computes the state root `commit` would produce for `changed`, without writing anything.
+    /// Computes the next root without writing it.
     pub fn preview_root(
         &self,
         height: Height,
         changed: &BTreeMap<IdentityId, IdentityState>,
+        events: &[SignedIdentityEvent],
+        signing_states: &BTreeMap<CredentialStatusQuery, IdentityState>,
     ) -> Result<RootHash, StorageError> {
-        let (root, _batch) = self.checked_update(height, changed)?;
+        let (root, _batch) = self.checked_update(height, changed, events, signing_states)?;
 
         Ok(root)
     }
@@ -195,6 +264,30 @@ impl LedgerStore {
             .transpose()?;
 
         Ok((state, IdentityStateProof::new(proof)))
+    }
+
+    /// Proves credential status or absence at the requested height.
+    pub fn prove_credential_status(
+        &self,
+        query: CredentialStatusQuery,
+        height: Height,
+    ) -> Result<(Vec<u8>, CredentialStatusProof), StorageError> {
+        let (value, proof) = Jmt::new(self).get_with_proof(query.key(), height.as_u64())?;
+        Ok((value.unwrap_or_default(), CredentialStatusProof::new(proof)))
+    }
+
+    /// Proves the credential's signing state at the requested height.
+    pub fn prove_credential_signing_state(
+        &self,
+        query: CredentialStatusQuery,
+        height: Height,
+    ) -> Result<(Vec<u8>, CredentialSigningStateProof), StorageError> {
+        let (value, proof) =
+            Jmt::new(self).get_with_proof(query.signing_state_key(), height.as_u64())?;
+        Ok((
+            value.unwrap_or_default(),
+            CredentialSigningStateProof::new(proof),
+        ))
     }
 
     /// Returns up to `limit` of an identity's stored events, starting at sequence `from`.
@@ -288,7 +381,7 @@ mod tests {
 
         let committed_root = {
             let store = LedgerStore::open(file.path())?;
-            let root = store.commit(height, &BTreeMap::new(), &[])?;
+            let root = store.commit(height, &BTreeMap::new(), &[], &BTreeMap::new())?;
 
             assert_eq!(root, Jmt::<LedgerStore>::EMPTY_ROOT);
             assert_eq!(store.state_root(height)?, root);
@@ -308,7 +401,7 @@ mod tests {
     fn commit_rejects_a_height_that_skips_ahead() -> Result<()> {
         let store = open_store()?;
 
-        let result = store.commit(Height::from_u64(2), &BTreeMap::new(), &[]);
+        let result = store.commit(Height::from_u64(2), &BTreeMap::new(), &[], &BTreeMap::new());
 
         assert!(matches!(
             result,
@@ -324,9 +417,9 @@ mod tests {
     #[test]
     fn commit_rejects_a_height_that_repeats_the_last_one() -> Result<()> {
         let store = open_store()?;
-        store.commit(Height::from_u64(1), &BTreeMap::new(), &[])?;
+        store.commit(Height::from_u64(1), &BTreeMap::new(), &[], &BTreeMap::new())?;
 
-        let result = store.commit(Height::from_u64(1), &BTreeMap::new(), &[]);
+        let result = store.commit(Height::from_u64(1), &BTreeMap::new(), &[], &BTreeMap::new());
 
         assert!(matches!(
             result,
@@ -352,7 +445,12 @@ mod tests {
                     let (event, _) = inception_event(&signer, seed)?;
                     let state = apply_all(&LedgerState::empty(), &[event])?;
 
-                    Ok(store.commit(Height::from_u64(1), state.identities(), &[])?)
+                    Ok(store.commit(
+                        Height::from_u64(1),
+                        state.identities(),
+                        &[],
+                        &BTreeMap::new(),
+                    )?)
                 })
             })
             .collect();
@@ -380,7 +478,12 @@ mod tests {
         let (event, _) = inception_event(&signer, 0x22)?;
         let state = apply_all(&LedgerState::empty(), &[event])?;
 
-        store.commit(Height::from_u64(1), state.identities(), &[])?;
+        store.commit(
+            Height::from_u64(1),
+            state.identities(),
+            &[],
+            &BTreeMap::new(),
+        )?;
 
         assert_eq!(store.height()?, 1);
         assert_eq!(store.load()?, state);
@@ -404,6 +507,7 @@ mod tests {
             Height::from_u64(1),
             inception_state.identities(),
             std::slice::from_ref(&inception),
+            &BTreeMap::new(),
         )?;
 
         let rotation = rotate_event(
@@ -418,6 +522,7 @@ mod tests {
             Height::from_u64(2),
             rotated_state.identities(),
             std::slice::from_ref(&rotation),
+            &BTreeMap::new(),
         )?;
 
         assert_eq!(
@@ -430,7 +535,12 @@ mod tests {
         );
         assert!(store.event_log(id, Sequence::from_u64(2), 10)?.is_empty());
 
-        let duplicate = store.commit(Height::from_u64(3), &BTreeMap::new(), &[inception]);
+        let duplicate = store.commit(
+            Height::from_u64(3),
+            &BTreeMap::new(),
+            &[inception],
+            &BTreeMap::new(),
+        );
 
         assert!(matches!(
             duplicate,
@@ -451,12 +561,22 @@ mod tests {
         let (event, _) = inception_event(&signer, 0x22)?;
         let state = apply_all(&LedgerState::empty(), &[event])?;
 
-        let previewed = store.preview_root(Height::from_u64(1), state.identities())?;
+        let previewed = store.preview_root(
+            Height::from_u64(1),
+            state.identities(),
+            &[],
+            &BTreeMap::new(),
+        )?;
 
         assert_eq!(store.height()?, 0);
         assert!(store.load()?.identities().is_empty());
 
-        store.commit(Height::from_u64(1), state.identities(), &[])?;
+        store.commit(
+            Height::from_u64(1),
+            state.identities(),
+            &[],
+            &BTreeMap::new(),
+        )?;
         let committed = store.state_root(Height::from_u64(1))?;
 
         assert_eq!(previewed, committed);
@@ -468,7 +588,8 @@ mod tests {
     fn preview_root_rejects_a_height_that_skips_ahead() -> Result<()> {
         let store = open_store()?;
 
-        let result = store.preview_root(Height::from_u64(2), &BTreeMap::new());
+        let result =
+            store.preview_root(Height::from_u64(2), &BTreeMap::new(), &[], &BTreeMap::new());
 
         assert!(matches!(
             result,
@@ -487,7 +608,12 @@ mod tests {
         let signer = signing_key(0x11);
         let (event, _) = inception_event(&signer, 0x22)?;
         let state = apply_all(&LedgerState::empty(), &[event])?;
-        store.commit(Height::from_u64(1), state.identities(), &[])?;
+        store.commit(
+            Height::from_u64(1),
+            state.identities(),
+            &[],
+            &BTreeMap::new(),
+        )?;
 
         let present_id = *state
             .identities()
@@ -518,11 +644,21 @@ mod tests {
 
         let (first_event, _) = inception_event(&signer, 0x22)?;
         let first_state = apply_all(&LedgerState::empty(), &[first_event])?;
-        store.commit(Height::from_u64(1), first_state.identities(), &[])?;
+        store.commit(
+            Height::from_u64(1),
+            first_state.identities(),
+            &[],
+            &BTreeMap::new(),
+        )?;
 
         let (second_event, _) = inception_event(&signer, 0x33)?;
         let second_state = apply_all(&LedgerState::empty(), &[second_event])?;
-        store.commit(Height::from_u64(2), second_state.identities(), &[])?;
+        store.commit(
+            Height::from_u64(2),
+            second_state.identities(),
+            &[],
+            &BTreeMap::new(),
+        )?;
 
         assert_eq!(store.load()?.identities().len(), 2);
 
@@ -563,7 +699,12 @@ mod tests {
         let (second, _) = inception_event(&signer, 0x33)?;
         let state = apply_all(&LedgerState::empty(), &[first, second])?;
 
-        store.commit(Height::from_u64(1), state.identities(), &[])?;
+        store.commit(
+            Height::from_u64(1),
+            state.identities(),
+            &[],
+            &BTreeMap::new(),
+        )?;
 
         assert_eq!(store.load()?.identities().len(), 2);
 
@@ -576,7 +717,12 @@ mod tests {
         let signer = signing_key(0x11);
         let (event, _) = inception_event(&signer, 0x22)?;
         let inception_state = apply_all(&LedgerState::empty(), &[event])?;
-        store.commit(Height::from_u64(1), inception_state.identities(), &[])?;
+        store.commit(
+            Height::from_u64(1),
+            inception_state.identities(),
+            &[],
+            &BTreeMap::new(),
+        )?;
 
         let identity = inception_state
             .identities()
@@ -585,7 +731,12 @@ mod tests {
             .context("expected an identity")?;
         let rotation = rotate_event(identity, 0x22, 0x44)?;
         let rotated_state = apply_all(&inception_state, &[rotation])?;
-        store.commit(Height::from_u64(2), rotated_state.identities(), &[])?;
+        store.commit(
+            Height::from_u64(2),
+            rotated_state.identities(),
+            &[],
+            &BTreeMap::new(),
+        )?;
 
         assert_eq!(store.height()?, 2);
         assert_eq!(store.load()?, rotated_state);
@@ -604,8 +755,18 @@ mod tests {
 
         let (root_1, root_2) = {
             let store = LedgerStore::open(file.path())?;
-            store.commit(Height::from_u64(1), first_state.identities(), &[])?;
-            store.commit(Height::from_u64(2), second_state.identities(), &[])?;
+            store.commit(
+                Height::from_u64(1),
+                first_state.identities(),
+                &[],
+                &BTreeMap::new(),
+            )?;
+            store.commit(
+                Height::from_u64(2),
+                second_state.identities(),
+                &[],
+                &BTreeMap::new(),
+            )?;
 
             let root_1 = store.state_root(Height::from_u64(1))?;
             let root_1_again = store.state_root(Height::from_u64(1))?;
@@ -648,7 +809,12 @@ mod tests {
 
         {
             let store = LedgerStore::open(file.path())?;
-            store.commit(Height::from_u64(1), state.identities(), &[])?;
+            store.commit(
+                Height::from_u64(1),
+                state.identities(),
+                &[],
+                &BTreeMap::new(),
+            )?;
         }
 
         let reopened = LedgerStore::open(file.path())?;

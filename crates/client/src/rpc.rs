@@ -1,4 +1,5 @@
 use anchor_codec::hex;
+use anchor_proof::{CredentialSigningStateProof, CredentialStatusQuery};
 use base64::prelude::*;
 use serde::Deserialize;
 use std::time::Duration;
@@ -6,9 +7,8 @@ use tendermint::block::signed_header::SignedHeader;
 
 use crate::RpcError;
 
-// The literal `"` characters are required by CometBFT's RPC server.
-const IDENTITY_QUERY_PATH: &str = "\"/identity\"";
-const IDENTITY_HISTORY_QUERY_PATH: &str = "\"/identity/history\"";
+const IDENTITY_QUERY_PATH: &str = "/identity";
+const IDENTITY_HISTORY_QUERY_PATH: &str = "/identity/history";
 
 pub struct RpcClient {
     base_urls: Vec<String>,
@@ -48,6 +48,13 @@ pub struct AbciQueryResponse {
     pub value: Vec<u8>,
     pub proof: Option<Vec<u8>>,
     pub height: u64,
+}
+
+pub(crate) struct CredentialVerificationResponses {
+    pub header: SignedHeader,
+    pub status: AbciQueryResponse,
+    pub signing_state: AbciQueryResponse,
+    pub issuer_state: AbciQueryResponse,
 }
 
 #[derive(Debug, Deserialize)]
@@ -321,7 +328,8 @@ impl RpcClient {
         }
 
         let query = [
-            ("path", path.to_string()),
+            // CometBFT requires literal quotation marks around the path.
+            ("path", format!("\"{path}\"")),
             ("data", format!("0x{}", hex::encode(data))),
             ("height", height.to_string()),
             ("prove", prove.to_string()),
@@ -407,36 +415,90 @@ impl RpcClient {
         &self,
         identity_id: [u8; 32],
     ) -> Result<(SignedHeader, AbciQueryResponse), RpcError> {
+        self.query_at_latest_verifiable_height(IDENTITY_QUERY_PATH, &identity_id)
+            .await
+    }
+
+    pub(crate) async fn credential_status_at_latest_verifiable_height(
+        &self,
+        query: CredentialStatusQuery,
+    ) -> Result<(SignedHeader, AbciQueryResponse), RpcError> {
+        self.query_at_latest_verifiable_height(CredentialStatusQuery::PATH, &query.to_bytes())
+            .await
+    }
+
+    pub(crate) async fn credential_verification_at_latest_verifiable_height(
+        &self,
+        issuer: [u8; 32],
+        query: CredentialStatusQuery,
+    ) -> Result<CredentialVerificationResponses, RpcError> {
+        self.with_endpoint(async |base_url| {
+            let header = self.signed_header_from(base_url, None).await?;
+            let height = verifiable_application_height(&header)?;
+            let data = query.to_bytes();
+            let status = self
+                .proven_query_from(base_url, CredentialStatusQuery::PATH, &data, height)
+                .await?;
+            let signing_state = self
+                .proven_query_from(base_url, CredentialSigningStateProof::PATH, &data, height)
+                .await?;
+            let issuer_state = self
+                .proven_query_from(base_url, IDENTITY_QUERY_PATH, &issuer, height)
+                .await?;
+            Ok(CredentialVerificationResponses {
+                header,
+                status,
+                signing_state,
+                issuer_state,
+            })
+        })
+        .await
+    }
+
+    async fn query_at_latest_verifiable_height(
+        &self,
+        path: &str,
+        data: &[u8],
+    ) -> Result<(SignedHeader, AbciQueryResponse), RpcError> {
         self.with_endpoint(async |base_url| {
             let signed_header = self.signed_header_from(base_url, None).await?;
-            let header_height = signed_header.header.height.value();
-
-            let state_height = header_height
-                .checked_sub(1)
-                .filter(|height| *height > 0)
-                .ok_or(RpcError::NoVerifiableApplicationHeight)?;
-
+            let state_height = verifiable_application_height(&signed_header)?;
             let response = self
-                .abci_query_raw_from(
-                    base_url,
-                    IDENTITY_QUERY_PATH,
-                    &identity_id,
-                    state_height,
-                    true,
-                )
+                .proven_query_from(base_url, path, data, state_height)
                 .await?;
-
-            if response.height != state_height {
-                return Err(RpcError::UnexpectedQueryHeight {
-                    expected: state_height,
-                    actual: response.height,
-                });
-            }
-
             Ok((signed_header, response))
         })
         .await
     }
+
+    async fn proven_query_from(
+        &self,
+        base_url: &str,
+        path: &str,
+        data: &[u8],
+        height: u64,
+    ) -> Result<AbciQueryResponse, RpcError> {
+        let response = self
+            .abci_query_raw_from(base_url, path, data, height, true)
+            .await?;
+        if response.height != height {
+            return Err(RpcError::UnexpectedQueryHeight {
+                expected: height,
+                actual: response.height,
+            });
+        }
+        Ok(response)
+    }
+}
+
+fn verifiable_application_height(header: &SignedHeader) -> Result<u64, RpcError> {
+    header
+        .header
+        .height
+        .value()
+        .checked_sub(1)
+        .filter(|height| *height > 0)
+        .ok_or(RpcError::NoVerifiableApplicationHeight)
 }
 
 fn http_client() -> reqwest::Client {

@@ -28,13 +28,21 @@ pub enum ClientError {
     TxRejected { stage: &'static str, log: String },
     #[error("identity {0:?} was not found")]
     UnknownIdentity(IdentityId),
+    #[error("credential is not committed on Anchor")]
+    UncommittedCredential,
+    #[error("credential is revoked on Anchor")]
+    RevokedCredential,
+    #[error("credential issuer is deactivated")]
+    DeactivatedCredentialIssuer,
+    #[error("credential has no committed signing state")]
+    MissingCredentialSigningState,
     #[error("signing key {0:?} does not match any key in the current control set")]
     KeyNotInControlSet(PublicKey),
     #[error("identity sequence is exhausted")]
     SequenceExhausted,
     #[error("chain has not committed any blocks yet")]
     ChainEmpty,
-    #[error("query response for an existing identity is missing its proof")]
+    #[error("query response is missing its proof")]
     MissingProof,
     #[error("signed-header verification failed: {0}")]
     Verification(#[from] VerificationError),
