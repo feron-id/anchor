@@ -9,6 +9,7 @@ publish = { workspace = true }
 anchor-codec = { path = "../codec" }
 anchor-commitment = { path = "../commitment" }
 anchor-identity = { path = "../identity" }
+anchor-proof = { path = "../proof" }
 anchor-state = { path = "../state" }
 anchor-storage = { path = "../storage" }
 tendermint-abci = "0.41.0"
@@ -16,7 +17,6 @@ tendermint-proto = "0.41.0"
 tracing = "0.1.44"
 
 [dev-dependencies]
-anchor-proof = { path = "../proof" }
 anchor-testing = { path = "../testing" }
 anyhow = "1.0.105"
 jmt = "0.12.0"

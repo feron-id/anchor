@@ -6,6 +6,7 @@ mod rpc;
 mod trusted;
 mod verification;
 
+pub use anchor_proof::CredentialStatus;
 pub use error::{ClientError, RpcError, TrustedError, VerificationError};
 pub use event::{
     EventRequest, InceptionRequest, authorize_assertion_key, authorize_device, commit_credential,
@@ -16,7 +17,10 @@ pub use event::{
     revoke_credential_with_assertion, revoke_device, rotate_control,
 };
 pub use history::{HistoryResult, history};
-pub use query::{QueryResult, query};
+pub use query::{
+    CredentialStatusResult, CredentialVerificationResult, QueryResult, query,
+    query_credential_status, query_credential_verification,
+};
 pub use rpc::RpcClient;
 pub use trusted::TrustedChain;
 pub use verification::VerificationPolicy;

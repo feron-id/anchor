@@ -5,7 +5,8 @@ use std::{
 
 use anchor_codec::{decode, encode, encode_list};
 use anchor_commitment::Height;
-use anchor_identity::{IdentityId, IdentityState, Sequence, SignedIdentityEvent};
+use anchor_identity::{IdentityAction, IdentityId, IdentityState, Sequence, SignedIdentityEvent};
+use anchor_proof::{CredentialSigningStateProof, CredentialStatusQuery, ProofError};
 use anchor_state::{LedgerState, apply_one};
 use anchor_storage::LedgerStore;
 use tendermint_abci::Application;
@@ -30,6 +31,7 @@ struct PendingCommit {
     height: Height,
     changed: BTreeMap<IdentityId, IdentityState>,
     events: Vec<SignedIdentityEvent>,
+    signing_states: BTreeMap<CredentialStatusQuery, IdentityState>,
     root: Vec<u8>,
 }
 
@@ -114,16 +116,9 @@ impl LedgerApplication {
             return query_error("query data must be a 32-byte identity ID");
         };
 
-        let height = if request.height == 0 {
-            match self.read_height() {
-                Ok(height) => height,
-                Err(response) => return *response,
-            }
-        } else {
-            match u64::try_from(request.height) {
-                Ok(height) => height,
-                Err(_) => return query_error("query height must not be negative"),
-            }
+        let height = match self.query_height(request.height) {
+            Ok(height) => height,
+            Err(response) => return *response,
         };
 
         let (state, proof) = match self.store.prove(id, Height::from_u64(height)) {
@@ -138,36 +133,108 @@ impl LedgerApplication {
             }
         };
 
-        let proof_ops = if request.prove {
-            match proof.to_bytes() {
-                Ok(data) => Some(ProofOps {
-                    ops: vec![ProofOp {
-                        r#type: IDENTITY_STATE_PROOF_OP.to_string(),
-                        key: request.data.to_vec(),
-                        data,
-                    }],
-                }),
-                Err(error) => {
-                    return query_error(format!("failed to encode identity state proof: {error}"));
-                }
-            }
-        } else {
-            None
+        state_query_response(request, height, value, IDENTITY_STATE_PROOF_OP, || {
+            proof.to_bytes()
+        })
+    }
+
+    fn query_credential(&self, request: RequestQuery) -> ResponseQuery {
+        let Some(query) = CredentialStatusQuery::from_slice(&request.data) else {
+            return query_error(
+                "credential status query data must be a 32-byte issuer ID followed by a 32-byte credential hash",
+            );
         };
 
-        let height = match response_height(height) {
+        let height = match self.query_height(request.height) {
             Ok(height) => height,
             Err(response) => return *response,
         };
 
-        ResponseQuery {
-            code: 0,
-            key: request.data,
-            value: value.into(),
-            proof_ops,
-            height,
-            ..Default::default()
+        if request.path == CredentialSigningStateProof::PATH {
+            let (value, proof) = match self
+                .store
+                .prove_credential_signing_state(query, Height::from_u64(height))
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    return query_error(format!(
+                        "failed to prove credential signing state: {error}"
+                    ));
+                }
+            };
+            return state_query_response(
+                request,
+                height,
+                value,
+                CredentialSigningStateProof::PROOF_OP,
+                || proof.to_bytes(),
+            );
         }
+
+        let (value, proof) = match self
+            .store
+            .prove_credential_status(query, Height::from_u64(height))
+        {
+            Ok(result) => result,
+            Err(error) => {
+                return query_error(format!("failed to prove credential status: {error}"));
+            }
+        };
+
+        state_query_response(
+            request,
+            height,
+            value,
+            CredentialStatusQuery::PROOF_OP,
+            || proof.to_bytes(),
+        )
+    }
+
+    fn query_height(&self, height: i64) -> Result<u64, Box<ResponseQuery>> {
+        if height == 0 {
+            self.read_height()
+        } else {
+            u64::try_from(height)
+                .map_err(|_| Box::new(query_error("query height must not be negative")))
+        }
+    }
+}
+
+fn state_query_response(
+    request: RequestQuery,
+    height: u64,
+    value: Vec<u8>,
+    proof_op: &str,
+    encode_proof: impl FnOnce() -> Result<Vec<u8>, ProofError>,
+) -> ResponseQuery {
+    let proof_ops = if request.prove {
+        let data = match encode_proof() {
+            Ok(data) => data,
+            Err(error) => return query_error(format!("failed to encode {proof_op}: {error}")),
+        };
+        Some(ProofOps {
+            ops: vec![ProofOp {
+                r#type: proof_op.to_string(),
+                key: request.data.to_vec(),
+                data,
+            }],
+        })
+    } else {
+        None
+    };
+
+    let height = match response_height(height) {
+        Ok(height) => height,
+        Err(response) => return *response,
+    };
+
+    ResponseQuery {
+        code: 0,
+        key: request.data,
+        value: value.into(),
+        proof_ops,
+        height,
+        ..Default::default()
     }
 }
 
@@ -214,6 +281,13 @@ impl Application for LedgerApplication {
 
         if request.path == IDENTITY_QUERY_PATH {
             return self.query_identity(request);
+        }
+
+        if matches!(
+            request.path.as_str(),
+            CredentialStatusQuery::PATH | CredentialSigningStateProof::PATH
+        ) {
+            return self.query_credential(request);
         }
 
         query_error(format!("unsupported query path: {}", request.path))
@@ -277,6 +351,7 @@ impl Application for LedgerApplication {
 
         let mut changed = BTreeMap::new();
         let mut events = Vec::new();
+        let mut signing_states = BTreeMap::new();
         let mut results = Vec::with_capacity(request.txs.len());
 
         for tx in request.txs {
@@ -295,6 +370,18 @@ impl Application for LedgerApplication {
 
             match apply_one(&state, &event) {
                 Ok(next) => {
+                    if let Some(signed) = event.as_ordinary()
+                        && let IdentityAction::CommitCredential(action) = signed.event().action()
+                    {
+                        let issuer = *next.id();
+                        let query = CredentialStatusQuery::new(issuer, *action.credential());
+                        signing_states.entry(query).or_insert_with(|| {
+                            state
+                                .identity(&issuer)
+                                .expect("accepted ordinary event has a predecessor")
+                                .clone()
+                        });
+                    }
                     events.push(event);
                     changed.insert(*next.id(), next.clone());
 
@@ -315,7 +402,7 @@ impl Application for LedgerApplication {
 
         let root = self
             .store
-            .preview_root(height, &changed)
+            .preview_root(height, &changed, &events, &signing_states)
             .unwrap_or_else(|error| {
                 tracing::error!(%error, height = height.as_u64(), "failed to preview ledger root");
 
@@ -334,6 +421,7 @@ impl Application for LedgerApplication {
             height,
             changed,
             events,
+            signing_states,
             root: root.clone(),
         });
 
@@ -362,7 +450,12 @@ impl Application for LedgerApplication {
 
         let root = self
             .store
-            .commit(pending.height, &pending.changed, &pending.events)
+            .commit(
+                pending.height,
+                &pending.changed,
+                &pending.events,
+                &pending.signing_states,
+            )
             .unwrap_or_else(|error| {
                 tracing::error!(
                     %error,
@@ -423,6 +516,176 @@ mod tests {
     }
 
     #[test]
+    fn credential_status_proves_history_and_terminal_revocation() -> Result<()> {
+        use anchor_identity::{
+            AuthorizeAssertionKey, CommitCredential, CredentialHash, IdentityAction, IdentityEvent,
+            RevokeAssertionKey, RevokeCredential, SignedOrdinaryEvent, derive_assertion_key_id,
+            derive_event_signature_target,
+        };
+        use anchor_proof::{
+            CredentialSigningStateProof, CredentialStatus, CredentialStatusProof,
+            CredentialStatusQuery,
+        };
+        use anchor_testing::{control_key, sign};
+
+        let (app, _file) = app()?;
+        let signer = signing_key(0x11);
+        let (inception, issuer) = inception_event(&signer, 0x22)?;
+        let credential = CredentialHash::from_bytes([0x42; 32]);
+        let revoked_first = CredentialHash::from_bytes([0x43; 32]);
+        let query = CredentialStatusQuery::new(issuer, credential);
+        let other_query = CredentialStatusQuery::new(issuer, revoked_first);
+        let mut state = anchor_identity::apply_inception(&inception)?;
+
+        let mut event = |action| -> Result<SignedIdentityEvent> {
+            let event = IdentityEvent::new(
+                issuer,
+                state.sequence().checked_next().expect("test sequence"),
+                *state.latest_event(),
+                action,
+            );
+            let target = derive_event_signature_target(&event)?;
+            let event = SignedIdentityEvent::ordinary(SignedOrdinaryEvent::new_control(
+                event,
+                vec![sign(0, &signer, target.as_bytes())],
+            )?);
+            state = anchor_identity::apply_ordinary_event(&state, &event)?;
+            Ok(event)
+        };
+
+        let finalize = |height, events: &[SignedIdentityEvent]| -> Result<RootHash> {
+            let block = app.finalize_block(RequestFinalizeBlock {
+                height,
+                txs: events
+                    .iter()
+                    .map(|event| encode(event).map(Into::into))
+                    .collect::<Result<_, _>>()?,
+                ..Default::default()
+            });
+            assert!(block.tx_results.iter().all(|result| result.code == 0));
+            app.commit();
+            Ok(RootHash(block.app_hash.as_ref().try_into()?))
+        };
+
+        let assert_status = |height, root, query: CredentialStatusQuery, expected| -> Result<()> {
+            let response = app.query(RequestQuery {
+                path: CredentialStatusQuery::PATH.to_owned(),
+                data: query.to_bytes().to_vec().into(),
+                height,
+                prove: true,
+            });
+            assert_eq!(response.code, 0, "{}", response.log);
+            assert_eq!(response.height, height);
+            let ops = response.proof_ops.expect("credential status proof");
+            let proof = CredentialStatusProof::from_bytes(&ops.ops[0].data)?;
+            assert_eq!(proof.verify(root, query, &response.value)?, expected);
+
+            let other_issuer =
+                CredentialStatusQuery::new(IdentityId::from_bytes([0x77; 32]), credential);
+            if expected != CredentialStatus::Unknown {
+                assert!(proof.verify(root, other_issuer, &response.value).is_err());
+                assert!(proof.verify(root, query, &[]).is_err());
+                let tampered = if expected == CredentialStatus::Active {
+                    CredentialStatus::Revoked
+                } else {
+                    CredentialStatus::Active
+                };
+                assert!(proof.verify(root, query, tampered.value()).is_err());
+            }
+            Ok(())
+        };
+
+        let assertion = control_key(&signing_key(0x33));
+        let assertion_id = derive_assertion_key_id(&assertion)?;
+        let root1 = finalize(1, &[inception])?;
+        let root2 = finalize(
+            2,
+            &[
+                event(IdentityAction::authorize_assertion_key(
+                    AuthorizeAssertionKey::new(assertion),
+                ))?,
+                event(IdentityAction::commit_credential(CommitCredential::new(
+                    credential,
+                )))?,
+                event(IdentityAction::revoke_assertion_key(
+                    RevokeAssertionKey::new(assertion_id),
+                ))?,
+                event(IdentityAction::commit_credential(CommitCredential::new(
+                    credential,
+                )))?,
+                event(IdentityAction::revoke_credential(RevokeCredential::new(
+                    revoked_first,
+                )))?,
+                event(IdentityAction::commit_credential(CommitCredential::new(
+                    revoked_first,
+                )))?,
+            ],
+        )?;
+        let root3 = finalize(
+            3,
+            &[event(IdentityAction::revoke_credential(
+                RevokeCredential::new(credential),
+            ))?],
+        )?;
+        let root4 = finalize(
+            4,
+            &[event(IdentityAction::commit_credential(
+                CommitCredential::new(credential),
+            ))?],
+        )?;
+
+        assert_status(1, root1, query, CredentialStatus::Unknown)?;
+        assert_status(2, root2, query, CredentialStatus::Active)?;
+        assert_status(2, root2, other_query, CredentialStatus::Revoked)?;
+        assert_status(3, root3, query, CredentialStatus::Revoked)?;
+        assert_status(4, root4, query, CredentialStatus::Revoked)?;
+
+        for (height, root) in [(2, root2), (4, root4)] {
+            let response = app.query(RequestQuery {
+                path: CredentialSigningStateProof::PATH.to_owned(),
+                data: query.to_bytes().to_vec().into(),
+                height,
+                prove: true,
+            });
+            assert_eq!(response.code, 0, "{}", response.log);
+            assert_eq!(response.height, height);
+            let ops = response.proof_ops.expect("credential signing state proof");
+            let proof = CredentialSigningStateProof::from_bytes(&ops.ops[0].data)?;
+            let state = proof
+                .verify(root, query, &response.value)?
+                .expect("first commitment");
+            assert_eq!(state.sequence(), Sequence::from_u64(1));
+            assert_eq!(state.assertion_keys().get(&assertion_id), Some(&assertion));
+            assert!(proof.verify(root, other_query, &response.value).is_err());
+        }
+
+        // Skip a sequence to reject the signed revocation.
+        let _predecessor = event(IdentityAction::commit_credential(CommitCredential::new(
+            credential,
+        )))?;
+        let rejected_hash = CredentialHash::from_bytes([0x44; 32]);
+        let rejected = event(IdentityAction::revoke_credential(RevokeCredential::new(
+            rejected_hash,
+        )))?;
+        let block = app.finalize_block(RequestFinalizeBlock {
+            txs: vec![encode(&rejected)?.into()],
+            height: 5,
+            ..Default::default()
+        });
+        assert_ne!(block.tx_results[0].code, 0);
+        app.commit();
+        let root5 = RootHash(block.app_hash.as_ref().try_into()?);
+        assert_eq!(root5, root4);
+        assert_status(
+            5,
+            root5,
+            CredentialStatusQuery::new(issuer, rejected_hash),
+            CredentialStatus::Unknown,
+        )?;
+        Ok(())
+    }
+
+    #[test]
     fn info_reports_zero_height_and_empty_hash_before_any_commit() -> Result<()> {
         let (app, _file) = app()?;
 
@@ -476,7 +739,7 @@ mod tests {
             let mut identities = BTreeMap::new();
             identities.insert(*state.id(), state);
             let store = LedgerStore::open(file.path())?;
-            store.commit(Height::from_u64(1), &identities, &[])?;
+            store.commit(Height::from_u64(1), &identities, &[], &BTreeMap::new())?;
         }
 
         let store = Arc::new(LedgerStore::open(file.path())?);
