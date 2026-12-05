@@ -1,14 +1,8 @@
-# Anchor
+# ![Anchor](./meta/anchor-banner.svg)
 
 **A distributed ledger for portable identity.**
 
-The decentralized state layer behind **Feron ID**,
-purpose-built for identity and authority.
-
-It provides a shared, consensus-backed source of truth without putting that
-state under the control of a single service.
-
-Not a general-purpose blockchain or cryptocurrency.
+Anchor gives Feron ID a shared, consensus-backed source of truth for identity and authority that no single service controls.
 
 ## → Development
 
